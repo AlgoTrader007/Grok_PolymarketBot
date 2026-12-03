@@ -16,7 +16,7 @@ fee_rate_default = 0.07   # crypto taker rate used only when Gamma omits feeSche
 [live]
 enabled = false                 # must also set POLYBTC_LIVE_CONFIRM=YES in the local environment
 order_type = "FAK"              # market buy: fill what is still available at or below the price cap, cancel the rest
-max_open_cost_usd = 75.0        # unsettled fill cost plus reserved stake
+max_open_cost_usd = 150        # unsettled fill cost plus reserved stake
 max_attempts_per_window = 2     # a retry is allowed only after a confirmed zero-fill, same side only
 submit_timeout_s = 20
 geoblock_max_age_s = 30
@@ -35,4 +35,4 @@ prob_clip        = 0.002  # clamp fair probs to [clip, 1-clip]
 [app]
 log_dir          = "logs"
 tick_log_every_s = 5      # model/market snapshot cadence for calibration
-timezone         = "America/Los_Angeles"
+timezone         = "America/New_York"
