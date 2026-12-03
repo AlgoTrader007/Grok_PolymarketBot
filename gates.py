@@ -11,6 +11,11 @@ from decimal import Decimal, ROUND_HALF_UP
 import model
 
 DUST_USD = Decimal("0.01")
+# Inclusive ask band. Exactly these prices are allowed; the ask itself is compared,
+# not ask plus fee. Code defaults apply when config.toml omits the key.
+DEFAULT_MIN_PRICE = 0.30
+DEFAULT_MAX_PRICE = 0.65
+DEFAULT_EDGE_THRESHOLD = 0.05
 OFFICIAL_GEOBLOCK_URL = "https://polymarket.com/api/geoblock"
 PROXY_ENV_NAMES = (
     "HTTP_PROXY",
@@ -178,6 +183,21 @@ def proxy_env_set(environ: dict) -> list[str]:
     return [name for name in PROXY_ENV_NAMES if str(environ.get(name) or "").strip()]
 
 
+def trader_band(trader: dict | None) -> dict:
+    """Resolve the ask floor, ask cap, and minimum edge.
+
+    `min_price`, `max_price`, and `edge_threshold` stay configurable. Missing keys
+    use the code defaults (0.30, 0.65, and 0.05). An explicit value, including 0,
+    is kept. Paper and live both read this so the band cannot diverge.
+    """
+    trader = trader or {}
+    return {
+        "min_price": float(trader["min_price"]) if "min_price" in trader else DEFAULT_MIN_PRICE,
+        "max_price": float(trader["max_price"]) if "max_price" in trader else DEFAULT_MAX_PRICE,
+        "edge_threshold": float(trader["edge_threshold"]) if "edge_threshold" in trader else DEFAULT_EDGE_THRESHOLD,
+    }
+
+
 def evaluate_entry(
     *,
     fair: float,
@@ -207,14 +227,24 @@ def evaluate_entry(
     accepting,
     live: bool,
     live_entry_allowed: bool,
+    min_price: float = DEFAULT_MIN_PRICE,
     open_cost_usd: float = 0.0,
     reserved_usd: float = 0.0,
     max_open_cost_usd: float = 0.0,
 ) -> dict:
-    """Decide whether one side may be entered. A skip never returns a reduced stake."""
+    """Decide whether one side may be entered. A skip never returns a reduced stake.
+
+    The band is inclusive and uses the ask, the same number the cap has always used,
+    not ask plus fee. Exactly min_price (default 0.30) and exactly max_price
+    (default 0.65) are allowed. A best ask strictly below the floor skips the
+    whole entry with `price_floor`, even when a higher ask sits behind it: a
+    fill-and-kill buy takes the cheapest asks up to the cap and would buy the
+    cheap quote. A best ask strictly above the cap skips with `price_cap`.
+    """
     rate = Decimal(str(fee_rate))
     exponent = Decimal(str(fee_exp))
     cap = Decimal(str(max_price))
+    floor = Decimal(str(min_price))
     edge_need = Decimal(str(edge_threshold))
     stake = Decimal(str(size_usd))
     fair_d = Decimal(str(fair))
@@ -269,6 +299,22 @@ def evaluate_entry(
             saw_off_tick = True
             break
         if price > cap:
+            if best is None:
+                per = fee_per_share(price, rate, exponent)
+                best = price
+                best_edge = fair_d - (price + per)
+                best_fee = per
+                best_size = size
+            break
+        if price < floor:
+            # Cheapest displayed ask is too cheap. Do not walk up to a higher ask:
+            # the order that would be sent cannot exclude this quote.
+            if best is None:
+                per = fee_per_share(price, rate, exponent)
+                best = price
+                best_edge = fair_d - (price + per)
+                best_fee = per
+                best_size = size
             break
         per = fee_per_share(price, rate, exponent)
         edge = fair_d - (price + per)
@@ -292,6 +338,8 @@ def evaluate_entry(
     fee = quantize_fee(fee)
     if best is None and not asks:
         level_reason = "no_book"
+    elif best is not None and best < floor:
+        level_reason = "price_floor"
     elif best is None and asks and _d(asks[0][0]) is not None and _d(asks[0][0]) > cap:
         level_reason = "price_cap"
     elif best is not None and best > cap:

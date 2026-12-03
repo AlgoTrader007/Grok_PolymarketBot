@@ -1,4 +1,4 @@
-"""Entry rules: fees, price cap, full stake, stale data, and one side per window."""
+"""Entry rules: fees, ask floor, ask cap, full stake, stale data, and one side per window."""
 from decimal import Decimal
 
 import gates
@@ -10,7 +10,8 @@ def _kw(**overrides):
         asks=[(0.50, 100)],
         fee_rate=0.07,
         fee_exp=1,
-        max_price=0.70,
+        max_price=0.65,
+        min_price=0.30,
         edge_threshold=0.05,
         size_usd=15,
         min_shares=5,
@@ -51,7 +52,8 @@ def test_full_stake_enters_when_edge_clears_fees():
     plan = gates.evaluate_entry(**_kw())
     assert plan["action"] == "enter"
     assert plan["cost_usd"] >= 15
-    assert plan["limit_price"] <= 0.70
+    assert plan["limit_price"] <= 0.65
+    assert plan["limit_price"] >= 0.30
     assert plan["edge"] >= 0.05
 
 
@@ -59,13 +61,98 @@ def test_edge_below_threshold_after_fees_is_rejected():
     plan = gates.evaluate_entry(**_kw(fair=0.55))
     assert plan["action"] == "skip"
     assert "edge" in plan["reasons"]
+    assert "price_floor" not in plan["reasons"]
+    assert "price_cap" not in plan["reasons"]
     assert plan["shares"] == 0
 
 
+def test_edge_threshold_stays_five_cents_and_is_configurable():
+    """0.0825 of edge clears 5c and fails 10c. The default argument stays 5c."""
+    assert gates.DEFAULT_EDGE_THRESHOLD == 0.05
+    accepted = gates.evaluate_entry(**_kw(edge_threshold=0.05))
+    rejected = gates.evaluate_entry(**_kw(edge_threshold=0.10))
+    assert accepted["action"] == "enter"
+    assert rejected["action"] == "skip"
+    assert "edge" in rejected["reasons"]
+
+
 def test_price_above_cap_is_rejected():
-    plan = gates.evaluate_entry(**_kw(fair=0.95, asks=[(0.71, 100)]))
+    plan = gates.evaluate_entry(**_kw(fair=0.95, asks=[(0.66, 100)]))
     assert plan["action"] == "skip"
     assert "price_cap" in plan["reasons"]
+    assert plan["shares"] == 0
+    # The old 70c default is outside the new cap.
+    above_old_cap = gates.evaluate_entry(**_kw(fair=0.95, asks=[(0.71, 100)]))
+    assert "price_cap" in above_old_cap["reasons"]
+
+
+def test_price_band_is_inclusive_and_matches_on_paper_and_live():
+    """Exactly 0.30 and exactly 0.65 are allowed. Strictly outside is not.
+
+    The ask is compared, not ask plus fee. A cheap quote in front of a
+    tradable ask skips the whole entry on both paths.
+    """
+    at_floor = gates.evaluate_entry(**_kw(fair=0.60, asks=[(0.30, 100)]))
+    assert at_floor["action"] == "enter"
+    assert at_floor["limit_price"] == 0.30
+    assert "price_floor" not in at_floor["reasons"]
+
+    at_cap = gates.evaluate_entry(**_kw(fair=0.90, asks=[(0.65, 100)]))
+    assert at_cap["action"] == "enter"
+    assert at_cap["limit_price"] == 0.65
+    assert "price_cap" not in at_cap["reasons"]
+
+    below = gates.evaluate_entry(**_kw(fair=0.99, asks=[(0.29, 100)]))
+    assert below["action"] == "skip"
+    assert below["reasons"] == ["price_floor"]
+    assert below["shares"] == 0
+    assert below["cost_usd"] == 0
+    assert below["best_ask"] == 0.29
+
+    above = gates.evaluate_entry(**_kw(fair=0.99, asks=[(0.66, 100)]))
+    assert above["action"] == "skip"
+    assert "price_cap" in above["reasons"]
+    assert "edge" not in above["reasons"]
+    assert above["shares"] == 0
+    assert above["best_ask"] == 0.66
+
+    # Edge still wins when the ask is exactly on the floor but the edge is short.
+    thin_edge = gates.evaluate_entry(**_kw(fair=0.36, asks=[(0.30, 100)]))
+    assert thin_edge["action"] == "skip"
+    assert "edge" in thin_edge["reasons"]
+    assert "price_floor" not in thin_edge["reasons"]
+
+    # Do not reach through a sub-floor ask to a higher one. FAK would buy the cheap ask.
+    hidden = gates.evaluate_entry(**_kw(fair=0.80, asks=[(0.10, 500), (0.40, 500)]))
+    assert hidden["action"] == "skip"
+    assert hidden["reasons"] == ["price_floor"]
+    assert hidden["shares"] == 0
+    assert hidden["best_ask"] == 0.10
+
+    def both(asks, fair):
+        paper = gates.evaluate_entry(**_kw(asks=asks, fair=fair, live=False))
+        live = gates.evaluate_entry(**_kw(
+            asks=asks, fair=fair, live=True, live_entry_allowed=True,
+        ))
+        assert paper["action"] == live["action"]
+        assert paper["reasons"] == live["reasons"]
+        assert paper["shares"] == live["shares"]
+        return paper
+
+    assert both([(0.22, 100)], 0.90)["reasons"] == ["price_floor"]
+    assert both([(0.70, 100)], 0.95)["reasons"] == ["price_cap"]
+    assert both([(0.50, 100)], 0.70)["action"] == "enter"
+
+    disabled = gates.evaluate_entry(**_kw(min_price=0, fair=0.50, asks=[(0.22, 100)]))
+    assert disabled["action"] == "enter"
+    assert "price_floor" not in disabled["reasons"]
+
+    # A configured cap of 0.70 still allows exactly 0.70. The default is what changed.
+    configured = gates.evaluate_entry(**_kw(fair=0.95, asks=[(0.70, 100)], max_price=0.70))
+    assert configured["action"] == "enter"
+    assert configured["limit_price"] == 0.70
+    still_capped = gates.evaluate_entry(**_kw(fair=0.95, asks=[(0.71, 100)], max_price=0.70))
+    assert "price_cap" in still_capped["reasons"]
 
 
 def test_thin_book_is_rejected_instead_of_a_smaller_stake():
