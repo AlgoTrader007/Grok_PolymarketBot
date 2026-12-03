@@ -18,8 +18,9 @@ BTC 5-minute Up/Down markets only (`btc-updown-5m-<unix start>`).
 
 | Rule | Value |
 |---|---|
-| Price cap | 0.70 per share |
-| Minimum net edge | 0.05 per share after the market's taker fee |
+| Price floor | 0.30 per share. Exactly 0.30 is allowed. A best ask below 0.30 is skipped (`price_floor`) |
+| Price cap | 0.65 per share. Exactly 0.65 is allowed. A best ask above 0.65 is skipped (`price_cap`) |
+| Minimum net edge | 0.05 per share after the market's taker fee (`edge_threshold`; unchanged) |
 | Stake | $15 of pUSD per entry, and only when the displayed book can fill all of it |
 | Direction | one side per window |
 | Default mode | paper |
@@ -33,9 +34,9 @@ Checked against public data on 2026-11-10 (no order was sent):
 
 ## What a live order actually does
 
-The displayed book must already show at least $15 of asks at prices that are on the tick, at or below 0.70, and still have at least 0.05 of edge after the fee. If it does not, the bot skips the window. It does not shrink the stake to whatever size is sitting there.
+The displayed book must already show at least $15 of asks at prices that are on the tick, at least 0.30, at most 0.65, and still have at least 0.05 of edge after the fee. Exactly 0.30 and exactly 0.65 are inside the band. The comparison is the ask itself, the same number `max_price` uses, not ask plus the fee. If the best ask is below 0.30, the bot skips that side with reason `price_floor` and does not buy a higher ask behind it. A fill-and-kill buy would take that cheaper ask. Above 0.65 the reason stays `price_cap`. Paper and live use this same check. If the book does not pass, the bot skips the window. It does not shrink the stake to whatever size is sitting there.
 
-When the book passes, live mode sends one Fill-And-Kill (FAK) buy through the official `polymarket-client` (`AsyncSecureClient.create_market_order` then `post_order`) for the $15 amount. `max_price` is the worst ask on that snapshot that still cleared the edge and the 0.70 cap, not a blank market buy.
+When the book passes, live mode sends one Fill-And-Kill (FAK) buy through the official `polymarket-client` (`AsyncSecureClient.create_market_order` then `post_order`) for the $15 amount. `max_price` is the worst ask on that snapshot that still cleared the floor, the edge, and the 0.65 cap, not a blank market buy. Paper mode applies the same floor, cap, and edge and does not send an order.
 
 Unavoidable exchange behavior, from the current order docs:
 
@@ -127,6 +128,15 @@ Report, using a calendar day in America/Los_Angeles:
 
 The report is also written to `reports\2026-11-10.md`. It does not place orders and does not enable live mode.
 
+Skip counts, from the same checkout. This reads `logs\events\skips.jsonl` and does not send an order:
+
+```text
+.\.venv\Scripts\python.exe skip_report.py
+.\.venv\Scripts\python.exe skip_report.py --day 2026-11-10
+```
+
+`price_floor` is a best ask below `min_price`. `price_cap` is a best ask above `max_price`. A repeated evaluation of the same window, side, and reason set is one line.
+
 ## Live PnL chart
 
 Run this in a third terminal while `bot.py` is running. It only reads `logs\trades.csv` and `logs\state.json` next to the script. It does not read `.env` and it does not send orders. Ctrl+C closes the chart and leaves the bot running. Times follow `timezone` in `config.toml` (currently America/Los_Angeles), not the Windows clock.
@@ -202,7 +212,7 @@ Allow entries on a later start only when you mean to. This does not start the bo
 .\.venv\Scripts\python.exe bot.py --clear-kill
 ```
 
-Risk limits in `config.toml`: price 0.70, edge 0.05 after fees, $15 stake, one side per window, at most two attempts and only after a confirmed zero fill, and $75 of open cost. The probability model is not a risk limit and was not refit.
+Risk limits in `config.toml`: price floor `min_price` 0.30, price cap `max_price` 0.65, edge `edge_threshold` 0.05 after fees, $15 stake, one side per window, at most two attempts and only after a confirmed zero fill, and $75 of open cost. Exactly 0.30 and exactly 0.65 are allowed. The probability model is not a risk limit and was not refit.
 
 ## Update from GitHub without losing logs or secrets
 
@@ -231,16 +241,17 @@ Leave the kill file in place if the next start must not enter. Remove it first w
 |---|---|
 | `model.py` | Unchanged fair P(Up). Driftless GBM with a 60-second TWAP. |
 | `bot.py` | Public feeds, gates, paper entries, official settlement, live submit loop |
-| `gates.py` | Edge, tick, depth, staleness, one-side, and geoblock decisions |
+| `gates.py` | Edge, ask floor, ask cap, tick, depth, staleness, one-side, and geoblock decisions |
 | `live_exec.py` | Official SDK adapter, durable intents, reconcile, cancel |
 | `settlement.py` | Official outcome and restart restore |
-| `view.py` | Reads `logs/state.json` |
+| `view.py` | Reads `logs/state.json`. Skip reasons show in the blocked line and the side status |
 | `risk_report.py` | Official rows only. Green week does not enable live mode |
+| `skip_report.py` | Counts `price_floor`, `price_cap`, and other reasons in `logs/events/skips.jsonl` |
 
-Logs in `logs/`: `signals.jsonl`, `trades.jsonl`, `trades.csv`, `ticks.jsonl`, `events.jsonl`, `state.json`, and `execution_state.json` (intents and open positions). Timestamps are America/Los_Angeles.
+Logs in `logs/`: `signals.jsonl`, `trades.jsonl`, `trades.csv`, `ticks.jsonl`, `events.jsonl`, `events/skips.jsonl` (entry skips, including `price_floor` and `price_cap`), `state.json`, and `execution_state.json` (intents and open positions). Timestamps are America/Los_Angeles.
 
 ## Tests
 
-`python -m pytest -q` covers config and geoblock refusal, edge and price and stake, stale data, both-side blocking, partial and rejected and ambiguous submits, duplicate prevention across a restart, official settlement retry, and the Python-only command docs. The order API is mocked. GitHub Actions runs that suite on `windows-latest` and `ubuntu-latest` with Python 3.12.
+`python -m pytest -q` covers config and geoblock refusal, the 0.30 ask floor, the 0.65 ask cap, the unchanged 0.05 edge, stake, stale data, both-side blocking, partial and rejected and ambiguous submits, duplicate prevention across a restart, official settlement retry, skip-reason counts, and the Python-only command docs. The order API is mocked. GitHub Actions runs that suite on `windows-latest` and `ubuntu-latest` with Python 3.12.
 
 Not tested, on purpose: no funded account, no real order, no cancel against the production CLOB, no live geoblock pass from an allowed country, and no claim that the model would have made money. A FAK partial caused by the book moving is implemented and mocked; the production matching engine was not exercised.
