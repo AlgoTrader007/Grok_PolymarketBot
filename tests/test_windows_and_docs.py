@@ -50,6 +50,14 @@ def test_python_commands_replace_shell_scripts():
     assert "POLYBTC_LIVE_CONFIRM=YES" not in example
     config = (ROOT / "config.toml").read_text(encoding="utf-8")
     assert "enabled = false" in config
+    assert "min_price        = 0.30" in config
+    assert "max_price        = 0.65" in config
+    assert "edge_threshold   = 0.05" in config
+    assert "max_price        = 0.70" not in config
+    assert "price_floor" in readme
+    assert "Exactly 0.30 and exactly 0.65 are inside the band" in readme
+    assert "skip_report.py" in readme
+    assert "events/skips.jsonl" in readme
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert r"D:\python\Grok_Polymarket" in readme
     assert "POLYBTC_LIVE_CONFIRM" in readme

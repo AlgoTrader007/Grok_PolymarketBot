@@ -3,7 +3,8 @@
 # One direction per window is always enforced. entries_per_side cannot enable both sides.
 [trader]
 edge_threshold   = 0.05   # fair_prob - (ask + fee_per_share) must reach this on every share bought
-max_price        = 0.70   # never pay more than 70c per share
+min_price        = 0.30   # best ask below this is skipped (price_floor); exactly 0.30 is allowed
+max_price        = 0.65   # never pay more than 65c per share; exactly 0.65 is allowed
 size_usd         = 15.0   # full stake required on the displayed book; thin books are skipped
 min_shares       = 5      # floor; the live book minimum is also required and can be higher
 min_secs_left    = 10     # no entries in the last N seconds

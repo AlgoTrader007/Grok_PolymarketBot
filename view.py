@@ -171,16 +171,18 @@ def render(path: Path = STATE_PATH):
         f"state file age {age_text} {fresh}  {path}"
     )
     sides = Table(title="Sides", expand=True)
-    for column in ("side", "fair", "bid", "ask", "ask size", "fee/sh", "edge", "book age"):
+    for column in ("side", "fair", "bid", "ask", "ask size", "fee/sh", "edge", "book age", "status"):
         sides.add_column(column)
     for side, detail in (evaluation.get("sides") or {}).items():
         edge = detail.get("edge")
         shown = f(edge, 3)
         if edge is not None and edge >= 0.05:
             shown = f"[green]{shown}[/green]"
+        status = detail.get("status") or "-"
         sides.add_row(
             side, f(detail.get("fair"), 3), f(detail.get("bid"), 2), f(detail.get("ask"), 2),
             f(detail.get("ask_size"), 1), f(detail.get("fee_ps"), 4), shown, f(detail.get("book_age"), 1),
+            str(status),
         )
     mode = state.get("mode") or "paper"
     title = "polybtc — PAPER" if mode == "paper" else f"polybtc — {mode.upper()}"

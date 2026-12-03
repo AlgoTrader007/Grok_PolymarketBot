@@ -19,6 +19,7 @@ import live_exec
 import model
 import persist
 import settlement
+import skip_report
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = tomllib.load(open(os.path.join(HERE, "config.toml"), "rb"))
@@ -41,7 +42,11 @@ def la(ts=None):
 
 def jlog(name, rec):
     rec = persist.redact_obj({"ts_la": la(), "ts": round(time.time(), 3), **rec}, S.secrets)
-    with open(os.path.join(LOG, name), "a", encoding="utf-8") as handle:
+    path = os.path.join(LOG, name)
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(rec, default=str) + "\n")
 
 
@@ -75,6 +80,8 @@ class State:
         self.shutdown = False
         self.pending_submits = []
         self.limits = {}
+        # (window start, side, reasons) already written to logs/events/skips.jsonl
+        self.skip_logged = {}
 
 
 S = State()
@@ -454,6 +461,19 @@ def _venue_min(market, book):
     return gates.strictest_min_size((book or {}).get("min_order_size"), market.get("min_order_size"), market.get("clob_min_size"))
 
 
+# Skip reasons worth a signals.jsonl / skips.jsonl line. price_floor is the ask floor.
+SIGNAL_SKIP_REASONS = (
+    "insufficient_depth",
+    "opposite_side",
+    "edge",
+    "price_cap",
+    "price_floor",
+    "feed_stale",
+    "ptb_stale",
+    "book_stale",
+)
+
+
 _last_eval_t = 0.0
 def trader_eval(force=False):
     global _last_eval_t
@@ -484,6 +504,8 @@ def trader_eval(force=False):
           "feed_lag": round(now - fair["data_ts"], 2), "sigma_ann": model.sec_to_ann(S.sigma), "sides": {},
           "mode": S.mode, "rules_ok": rules_ok}
     window_reasons = []
+    # One band for both sides. Paper (record_paper) and live (begin_intent) share this gate.
+    band = gates.trader_band(TC)
     for side, token, side_fair in (("Up", mk["up"], fair["p_up"]), ("Down", mk["down"], 1 - fair["p_up"])):
         book = S.books.get(token) or {}
         asks = sorted((book.get("asks") or {}).items())
@@ -492,7 +514,8 @@ def trader_eval(force=False):
         occupied = side if block == "already_entered" else ("Down" if side == "Up" else "Up") if block == "opposite_side" else None
         plan = gates.evaluate_entry(
             fair=side_fair, asks=asks, fee_rate=mk["fee_rate"], fee_exp=mk["fee_exp"],
-            max_price=TC["max_price"], edge_threshold=TC["edge_threshold"], size_usd=TC["size_usd"],
+            max_price=band["max_price"], min_price=band["min_price"], edge_threshold=band["edge_threshold"],
+            size_usd=TC["size_usd"],
             min_shares=TC["min_shares"], tick=_venue_tick(mk, book), min_order_size=_venue_min(mk, book),
             book_age_s=(now - book["t"]) if book.get("t") else None, book_exchange_age_s=exch_age,
             max_book_age_s=TC["max_book_age_s"], feed_fresh=feed_fresh, ptb_fresh=bool(mk.get("ptb_fresh")),
@@ -517,11 +540,15 @@ def trader_eval(force=False):
                "sigma_ann": round(model.sec_to_ann(S.sigma), 3), "blocked": plan["reasons"], "rules": rules_reason}
         if plan["action"] != "enter":
             key = (cur, side, tuple(plan["reasons"]))
-            if plan["reasons"] and S.last_eval.get("_sigkey") != key and any(
-                reason in plan["reasons"] for reason in ("insufficient_depth", "opposite_side", "edge", "price_cap", "feed_stale", "ptb_stale", "book_stale")
-            ):
+            notable = plan["reasons"] and any(reason in plan["reasons"] for reason in SIGNAL_SKIP_REASONS)
+            if notable and S.last_eval.get("_sigkey") != key:
                 jlog("signals.jsonl", sig)
                 S.last_eval["_sigkey"] = key
+            if notable and S.skip_logged.get(side) != key:
+                jlog(skip_report.RELATIVE_LOG, skip_report.record(
+                    mk["slug"], side, plan, band["min_price"], band["max_price"],
+                ))
+                S.skip_logged[side] = key
             window_reasons.extend(plan["reasons"])
             continue
         jlog("signals.jsonl", sig)
@@ -815,6 +842,12 @@ def format_check(cfg, environ, kill_exists: bool, env_file_exists: bool) -> tupl
         "env_file: " + ("present" if env_file_exists else "absent"),
         "orders: not sent",
     ]
+    band = gates.trader_band(cfg.get("trader") or {})
+    lines.extend([
+        f"min_price: {band['min_price']:.2f}",
+        f"max_price: {band['max_price']:.2f}",
+        f"edge_threshold: {band['edge_threshold']:.2f}",
+    ])
     if mode == "live_config_ready":
         lines.append("note: geoblock and closed-only are checked only while bot.py is running; this check did not contact the exchange")
     code = 1 if limits["requested"] and not limits["ready"] else 0
