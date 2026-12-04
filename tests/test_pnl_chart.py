@@ -1,7 +1,10 @@
-"""PnL math, official CSV rows, stale reads, and a headless PNG."""
+"""PnL math, official CSV rows, stale reads, and the headless web chart."""
 import json
+import logging
 import threading
+import time
 import urllib.request
+import warnings
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -164,3 +167,243 @@ def test_png_and_local_page_do_not_trade(tmp_path):
 
 def time_now():
     return 1_700_000_000.0
+
+
+def _chart_summary():
+    trades = [
+        _trade("2026-11-10T10:00:00-08:00", 4.5, "WIN"),
+        _trade("2026-11-10T10:05:00-08:00", -8.2, "LOSS"),
+    ]
+    return build_summary(Book(trades=trades, state_mtime=time_now()), LA, "America/Los_Angeles", now=time_now())
+
+
+def _web_handler(server, path):
+    handler = server.RequestHandlerClass.__new__(server.RequestHandlerClass)
+    handler.path = path
+    handler.close_connection = False
+    handler.events = []
+
+    def send_response(code, message=None):
+        handler.events.append(("status", code))
+
+    def send_header(key, value):
+        handler.events.append(("header", key))
+
+    def end_headers():
+        handler.events.append(("end",))
+
+    handler.send_response = send_response
+    handler.send_header = send_header
+    handler.end_headers = end_headers
+    return handler
+
+
+class _Body:
+    def __init__(self, raise_after=None):
+        self.chunks = []
+        self.raise_after = raise_after
+
+    def write(self, data):
+        blob = bytes(data)
+        self.chunks.append(blob)
+        if self.raise_after is not None:
+            raise self.raise_after(10053, "An established connection was aborted")
+        return len(blob)
+
+
+def test_render_png_closes_figures_and_does_not_use_pyplot(monkeypatch):
+    import matplotlib
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+    summary = _chart_summary()
+    before = list(plt.get_fignums())
+    closed = []
+    real_close = plt.close
+
+    def spy(fig=None):
+        assert isinstance(getattr(fig, "canvas", None), FigureCanvasAgg)
+        assert list(plt.get_fignums()) == before
+        closed.append(fig)
+        return real_close(fig)
+
+    def forbid_figure(*args, **kwargs):
+        raise AssertionError("web rendering must not call pyplot.figure")
+
+    monkeypatch.setattr(plt, "close", spy)
+    monkeypatch.setattr(plt, "figure", forbid_figure)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for _ in range(21):
+            png = pnl_chart.render_png(summary, LA)
+            assert png.startswith(b"\x89PNG")
+    assert len(closed) == 21
+    assert list(plt.get_fignums()) == before
+    assert matplotlib.get_backend().lower() == "agg"
+    assert not any("More than 20 figures" in str(item.message) for item in caught)
+
+    def boom(fig, summary, tz):
+        raise RuntimeError("draw failed")
+
+    monkeypatch.setattr(pnl_chart, "draw", boom)
+    try:
+        pnl_chart.render_png(summary, LA)
+    except RuntimeError as exc:
+        assert str(exc) == "draw failed"
+    else:
+        raise AssertionError("draw failure should propagate")
+    assert len(closed) == 22
+    assert list(plt.get_fignums()) == before
+
+
+def test_aborted_chart_write_is_ignored(caplog):
+    summary = _chart_summary()
+    server = pnl_chart.serve(lambda: summary, LA, port=0)
+    try:
+        assert server.server_address[0] == "127.0.0.1"
+        with caplog.at_level(logging.DEBUG, logger="pnl_chart"):
+            for exc_type in (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                handler = _web_handler(server, "/pnl.png?t=1")
+                body = _Body(raise_after=exc_type)
+                handler.wfile = body
+                handler.do_GET()
+                assert handler.events[0] == ("status", 200)
+                assert ("end",) in handler.events
+                assert ("status", 500) not in handler.events
+                assert body.chunks and body.chunks[0].startswith(b"\x89PNG")
+                assert handler.close_connection is True
+    finally:
+        server.server_close()
+    assert "PnL chart render failed" not in caplog.text
+    assert "client closed the chart connection (ConnectionAbortedError)" in caplog.text
+    assert "client closed the chart connection (ConnectionResetError)" in caplog.text
+    assert "client closed the chart connection (BrokenPipeError)" in caplog.text
+
+
+def test_request_loop_ignores_a_disconnected_client(monkeypatch):
+    server = pnl_chart.serve(lambda: _chart_summary(), LA, port=0)
+    try:
+        handler = server.RequestHandlerClass.__new__(server.RequestHandlerClass)
+        handler.close_connection = False
+
+        def fail(self):
+            raise ConnectionAbortedError(10053, "aborted")
+
+        monkeypatch.setattr(pnl_chart.BaseHTTPRequestHandler, "handle_one_request", fail)
+        handler.handle_one_request()
+        assert handler.close_connection is True
+    finally:
+        server.server_close()
+
+
+def test_render_failure_is_a_complete_500(caplog):
+    summary = _chart_summary()
+    state = {"calls": 0, "headers_at_render": None}
+
+    def load():
+        state["calls"] += 1
+        state["headers_at_render"] = list(handler.events)
+        if state["calls"] == 1:
+            raise RuntimeError("bad book")
+        return summary
+
+    server = pnl_chart.serve(load, LA, port=0)
+    try:
+        handler = _web_handler(server, "/pnl.png")
+        failed = _Body()
+        handler.wfile = failed
+        with caplog.at_level(logging.ERROR, logger="pnl_chart"):
+            handler.do_GET()
+        assert state["headers_at_render"] == []
+        assert handler.events[0] == ("status", 500)
+        assert ("status", 200) not in handler.events
+        written = b"".join(failed.chunks)
+        assert written == b"chart render failed\n"
+        assert not written.startswith(b"\x89PNG")
+
+        handler = _web_handler(server, "/pnl.png")
+        ok = _Body()
+        handler.wfile = ok
+        handler.do_GET()
+        assert ("status", 200) in handler.events
+        assert b"".join(ok.chunks).startswith(b"\x89PNG")
+    finally:
+        server.server_close()
+    assert "PnL chart render failed" in caplog.text
+
+
+def test_rapid_refreshes_reuse_one_png(monkeypatch):
+    summary = _chart_summary()
+    clock = {"now": 1_000.0}
+    calls = {"n": 0}
+    monkeypatch.setattr(pnl_chart.time, "monotonic", lambda: clock["now"])
+
+    def fake(summary, tz):
+        calls["n"] += 1
+        return b"\x89PNG\r\n\x1a\n" + str(calls["n"]).encode()
+
+    monkeypatch.setattr(pnl_chart, "render_png", fake)
+    server = pnl_chart.serve(lambda: summary, LA, port=0, interval=5)
+    try:
+        def fetch(path):
+            handler = _web_handler(server, path)
+            body = _Body()
+            handler.wfile = body
+            handler.do_GET()
+            assert ("status", 200) in handler.events
+            return b"".join(body.chunks)
+
+        first = fetch("/pnl.png?t=1")
+        clock["now"] += 1.9
+        second = fetch("/pnl.png?t=2")
+        assert calls["n"] == 1
+        assert first == second
+        clock["now"] += 0.1
+        third = fetch("/pnl.png?t=3")
+        assert calls["n"] == 2
+        assert third != first
+    finally:
+        server.server_close()
+
+
+def test_overlapping_chart_requests_render_one_at_a_time(monkeypatch):
+    summary = _chart_summary()
+    state = {"n": 0, "max": 0}
+    counter = threading.Lock()
+
+    def slow(summary, tz):
+        with counter:
+            state["n"] += 1
+            state["max"] = max(state["max"], state["n"])
+        try:
+            time.sleep(0.25)
+            return b"\x89PNG\r\n\x1a\n"
+        finally:
+            with counter:
+                state["n"] -= 1
+
+    monkeypatch.setattr(pnl_chart, "render_png", slow)
+    server = pnl_chart.serve(lambda: summary, LA, port=0, interval=0)
+    errors = []
+    try:
+        barrier = threading.Barrier(4)
+
+        def once():
+            try:
+                handler = _web_handler(server, "/pnl.png")
+                handler.wfile = _Body()
+                barrier.wait(timeout=5)
+                handler.do_GET()
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=once) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+    finally:
+        server.server_close()
+    assert errors == []
+    assert state["max"] == 1
