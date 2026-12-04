@@ -11,7 +11,9 @@ import argparse
 import csv
 import io
 import json
+import logging
 import sys
+import threading
 import time
 import tomllib
 from dataclasses import dataclass, field
@@ -25,6 +27,13 @@ import view
 
 ROOT = Path(__file__).resolve().parent
 STALE_AFTER_S = view.STALE_AFTER_S
+log = logging.getLogger(__name__)
+
+# A refresh replaces the image request. The browser then aborts the write.
+_CLIENT_DISCONNECT = (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)
+# Rapid refreshes share one PNG. Matplotlib itself is not thread-safe.
+_CHART_CACHE_S = 2.0
+_RENDER_LOCK = threading.RLock()
 
 
 @dataclass
@@ -429,17 +438,40 @@ def draw(fig, summary: Summary, tz: ZoneInfo) -> None:
     fig.tight_layout()
 
 
-def render_png(summary: Summary, tz: ZoneInfo) -> bytes:
+def _use_agg_backend() -> None:
+    """Non-GUI Agg backend, including when pyplot was already imported."""
     import matplotlib
-    matplotlib.use("Agg", force=False)
-    import matplotlib.pyplot as plt
+    matplotlib.use("Agg")
 
-    figure = plt.figure(figsize=(12, 8), dpi=120)
-    draw(figure, summary, tz)
-    buffer = io.BytesIO()
-    figure.savefig(buffer, format="png", bbox_inches="tight")
-    plt.close(figure)
-    return buffer.getvalue()
+
+def _close_figure(figure) -> None:
+    """Drop a chart figure. Safe when the figure was never registered with pyplot."""
+    import matplotlib.pyplot as plt
+    try:
+        plt.close(figure)
+    finally:
+        canvas = getattr(figure, "canvas", None)
+        if canvas is not None and getattr(canvas, "renderer", None) is not None:
+            canvas.renderer = None
+        figure.clear()
+
+
+def render_png(summary: Summary, tz: ZoneInfo) -> bytes:
+    """Render one PNG on an Agg canvas and always close the figure."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    with _RENDER_LOCK:
+        _use_agg_backend()
+        figure = Figure(figsize=(12, 8), dpi=120)
+        FigureCanvasAgg(figure)
+        try:
+            draw(figure, summary, tz)
+            buffer = io.BytesIO()
+            figure.savefig(buffer, format="png", bbox_inches="tight")
+            return buffer.getvalue()
+        finally:
+            _close_figure(figure)
 
 
 def save_png(summary: Summary, tz: ZoneInfo, path: Path) -> None:
@@ -465,7 +497,23 @@ setInterval(function () {{
 
 
 def serve(load_summary, tz: ZoneInfo, host: str = "127.0.0.1", port: int = 8765, interval: float = 5.0):
+    """Serve the chart on one machine. PNG work is serialized and reused for a moment."""
+    _use_agg_backend()
     page = _page(interval)
+    cache_for = min(_CHART_CACHE_S, interval)
+    cached_png: bytes | None = None
+    cached_at = 0.0
+
+    def chart_png() -> bytes:
+        nonlocal cached_png, cached_at
+        with _RENDER_LOCK:
+            now = time.monotonic()
+            if cached_png is not None and (now - cached_at) < cache_for:
+                return cached_png
+            png = render_png(load_summary(), tz)
+            cached_png = png
+            cached_at = time.monotonic()
+            return png
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -473,15 +521,45 @@ def serve(load_summary, tz: ZoneInfo, host: str = "127.0.0.1", port: int = 8765,
             if path in ("/", "/index.html"):
                 body, kind = page, "text/html; charset=utf-8"
             elif path == "/pnl.png":
-                body, kind = render_png(load_summary(), tz), "image/png"
+                # Render before any header so a failure can still be a complete 500.
+                try:
+                    body = chart_png()
+                except _CLIENT_DISCONNECT as exc:
+                    self._client_left(exc)
+                    return
+                except Exception:
+                    log.exception("PnL chart render failed")
+                    self._send(500, "text/plain; charset=utf-8", b"chart render failed\n")
+                    return
+                kind = "image/png"
             else:
-                self.send_error(404)
+                try:
+                    self.send_error(404)
+                except _CLIENT_DISCONNECT as exc:
+                    self._client_left(exc)
                 return
-            self.send_response(200)
-            self.send_header("Content-Type", kind)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send(200, kind, body)
+
+        def _send(self, code: int, kind: str, body: bytes) -> None:
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except _CLIENT_DISCONNECT as exc:
+                self._client_left(exc)
+
+        def _client_left(self, exc: BaseException) -> None:
+            self.close_connection = True
+            log.debug("client closed the chart connection (%s)", type(exc).__name__)
+
+        def handle_one_request(self):
+            # flush() runs after do_GET and can still raise once the browser is gone.
+            try:
+                super().handle_one_request()
+            except _CLIENT_DISCONNECT as exc:
+                self._client_left(exc)
 
         def log_message(self, fmt, *args):
             return
