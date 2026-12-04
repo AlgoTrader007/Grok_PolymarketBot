@@ -30,7 +30,7 @@ Checked against public data on 2026-11-10 (no order was sent):
 * Gamma `feeSchedule` was `rate 0.07`, `exponent 1`, taker only. That matches the published crypto fee `fee = shares × 0.07 × price × (1 − price)`, rounded to 5 decimal pUSD. At 100 shares the fee is $1.75 at 0.50 and $1.47 at 0.70. Makers pay zero. This bot takes liquidity, so the fee applies. `takerBaseFee: 1000` on that payload is not used as the rate.
 * The order book reported `tick_size` 0.01 and `min_order_size` 5. CLOB market info reported `mts` 0.001 and `mos` 5. Prices must fit the coarser 0.01 tick. If those tick sources disagree in a way that is not a multiple, the bot does not send an order.
 * The market version was `v1` (CTF token ids). A `v2` market is not traded.
-* Resolution source: Chainlink BTC/USD 60-second TWAP (`https://data.chain.link/streams/btc-usd-twap-60s-streams`). Up if the final TWAP is greater than or equal to the TWAP at the start. Down otherwise. Coinbase prices are only a lag nowcast for the unchanged model. They are not the settlement price.
+* Resolution source: Chainlink BTC/USD 60-second TWAP (`https://data.chain.link/streams/btc-usd-twap-60s-streams`). Up if the final TWAP is greater than or equal to the TWAP at the start. Down otherwise. The bot reads that Chainlink spot and TWAP60 series from PolyBolt (`wss://ws-live-v2.polymarket.com/ws`). Coinbase prices are only a lag nowcast for the unchanged model. They are not the settlement price.
 
 ## What a live order actually does
 
@@ -56,7 +56,7 @@ A position stays open until Gamma reports an official result: a closed market wh
 
 On startup the bot reloads every unresolved position, including ones older than 15 minutes, and keeps asking Gamma. Official results are retried every 15 seconds for the first 30 minutes after the window, then every 60 seconds, with no cutoff. `UNKNOWN` and feed-only rows already in `trades.csv` are not counted as realized PnL.
 
-The price-to-beat used for a new entry must have been received live from the RTDS TWAP at the start second. A late backfill does not make the window tradable. A hole in the Chainlink spot series longer than `max_feed_lag_s` (6 seconds) blocks that window for the rest of the window. A stale book blocks entry as well.
+The price-to-beat used for a new entry must have been received live from the PolyBolt Chainlink TWAP60 at the start second. A late backfill does not make the window tradable. A hole in the Chainlink spot series longer than `max_feed_lag_s` (6 seconds) blocks that window for the rest of the window. A stale book blocks entry as well. Set `[feed] source = "rtds"` only to use the legacy public socket; the default is `polybolt`.
 
 ## Install and run with Python
 
@@ -80,6 +80,13 @@ py -3.12 -m venv .venv
 
 Skip the copy command if `.env` already exists. Live trading is still off. On a machine where `py` is not the launcher, use `python -m venv .venv` and then `.venv\Scripts\python.exe` the same way. The Linux form of the same steps is `python3 -m venv .venv` and `.venv/bin/python`.
 
+Fill in the PolyBolt placeholders in `.env` before expecting prices. These are not the signer private key and not the builder key:
+
+* `POLYMARKET_CLOB_API_KEY`, `POLYMARKET_CLOB_SECRET`, and `POLYMARKET_CLOB_PASSPHRASE` are the CLOB L2 API key, secret, and passphrase.
+* `POLYMARKET_CHAINLINK_API_KEY` is the Chainlink Data Streams username (the value labeled Username in the Chainlink app). PolyBolt requires it on the auth frame for Chainlink spot and TWAP60.
+
+Leave the values blank until you have them. Do not commit `.env`.
+
 Check the local configuration. This does not contact the exchange and does not send an order:
 
 ```text
@@ -87,7 +94,20 @@ cd D:\python\Grok_Polymarket
 .\.venv\Scripts\python.exe bot.py --check
 ```
 
-A default checkout prints `mode: paper` and `orders: not sent`.
+A default checkout prints `mode: paper` and `orders: not sent`. Until the four PolyBolt variables are set it also prints `feed.source: polybolt` and `feed.creds: no`, names the missing variables, and exits non-zero. It still does not print secret values and does not send an order. With the variables set, the same command prints `feed.creds: yes` and exits zero while paper mode is still the default.
+
+Verify the feed from that checkout. `python bot.py --check` is the same check as the Windows command above. Then start the bot and, in a second terminal, open the viewer. Spot, TWAP60, and to-beat fill in once PolyBolt is delivering Chainlink prices. The feed line shows `polybolt` and `live`. Feed lag stays on that same line. If the variables are missing, the process stays up, shows the missing names in that feed status, and waits. It does not tight-loop reconnects and it does not send an order.
+
+```text
+python bot.py --check
+python -u bot.py
+```
+
+```text
+python view.py
+```
+
+On this VPS the same three commands are `.\.venv\Scripts\python.exe bot.py --check`, `.\.venv\Scripts\python.exe -u bot.py`, and `.\.venv\Scripts\python.exe view.py`.
 
 Run in the foreground. This is the supported way to run it. Leave the terminal open.
 
@@ -108,7 +128,7 @@ cd D:\python\Grok_Polymarket
 .\.venv\Scripts\python.exe -c "print(open(r'logs\state.json', encoding='utf-8').read())"
 ```
 
-`view.py` reads `logs\state.json` beside `view.py`, not whatever directory the shell happens to be in. Ctrl+C stops only the viewer. `bot.py` keeps running. The clock is the `timezone` in `config.toml` (currently America/Los_Angeles) and is shown with that timestamp's numeric UTC offset. It is not relabeled PT or converted to the Windows time zone. Windows does not ship that zone database; `tzdata` in `requirements.txt` supplies it.
+`view.py` reads `logs\state.json` beside `view.py`, not whatever directory the shell happens to be in. Ctrl+C stops only the viewer. `bot.py` keeps running. The clock is the `timezone` in `config.toml` (currently America/New_York, Eastern Time) and is shown with that timestamp's numeric UTC offset. It is not relabeled ET or converted to the Windows time zone. Windows does not ship that zone database; `tzdata` in `requirements.txt` supplies it.
 
 If the picture stops changing, check the file from a new terminal:
 
@@ -139,7 +159,7 @@ Skip counts, from the same checkout. This reads `logs\events\skips.jsonl` and do
 
 ## Live PnL chart
 
-Run this in a third terminal while `bot.py` is running. It only reads `logs\trades.csv` and `logs\state.json` next to the script. It does not read `.env` and it does not send orders. Ctrl+C closes the chart and leaves the bot running. Times follow `timezone` in `config.toml` (currently America/Los_Angeles), not the Windows clock.
+Run this in a third terminal while `bot.py` is running. It only reads `logs\trades.csv` and `logs\state.json` next to the script. It does not read `.env` and it does not send orders. Ctrl+C closes the chart and leaves the bot running. Times follow `timezone` in `config.toml` (currently America/New_York, Eastern Time), not the Windows clock.
 
 ```text
 .\.venv\Scripts\python.exe pnl_chart.py
@@ -166,6 +186,10 @@ Secrets are read from the process environment and, if present, from a local `.en
 | `POLYMARKET_BUILDER_SECRET` | Optional. Builder secret |
 | `POLYMARKET_BUILDER_PASSPHRASE` | Optional. Builder passphrase |
 | `POLYBTC_KILL` | Set to `1` to latch the kill switch |
+| `POLYMARKET_CLOB_API_KEY` | PolyBolt CLOB API key. Not the signer and not the builder key |
+| `POLYMARKET_CLOB_SECRET` | PolyBolt CLOB API secret |
+| `POLYMARKET_CLOB_PASSPHRASE` | PolyBolt CLOB API passphrase |
+| `POLYMARKET_CHAINLINK_API_KEY` | Chainlink Data Streams username, sent as `chainlink_api_key` |
 
 Wallet types are chosen by the SDK, not by a hard-coded signature number. Accounts created on polymarket.com on or after 2026-05-04 use a deposit wallet (signature type 3, POLY_1271). Older email or Google accounts use a proxy wallet (type 1). MetaMask or Rabby accounts use a Safe (type 2). `POLYMARKET_WALLET_ADDRESS` is that account wallet, copied from the Polymarket profile, not a newly guessed address. The private key is the signer for that wallet. Relayer and builder keys are not required to place CLOB orders for an existing wallet. This bot will not deploy a wallet for you.
 
@@ -241,6 +265,7 @@ Leave the kill file in place if the next start must not enter. Remove it first w
 |---|---|
 | `model.py` | Unchanged fair P(Up). Driftless GBM with a 60-second TWAP. |
 | `bot.py` | Public feeds, gates, paper entries, official settlement, live submit loop |
+| `feed.py` | PolyBolt Chainlink BTC/USD spot and TWAP60. Legacy RTDS stays selectable |
 | `gates.py` | Edge, ask floor, ask cap, tick, depth, staleness, one-side, and geoblock decisions |
 | `live_exec.py` | Official SDK adapter, durable intents, reconcile, cancel |
 | `settlement.py` | Official outcome and restart restore |
@@ -248,7 +273,7 @@ Leave the kill file in place if the next start must not enter. Remove it first w
 | `risk_report.py` | Official rows only. Green week does not enable live mode |
 | `skip_report.py` | Counts `price_floor`, `price_cap`, and other reasons in `logs/events/skips.jsonl` |
 
-Logs in `logs/`: `signals.jsonl`, `trades.jsonl`, `trades.csv`, `ticks.jsonl`, `events.jsonl`, `events/skips.jsonl` (entry skips, including `price_floor` and `price_cap`), `state.json`, and `execution_state.json` (intents and open positions). Timestamps are America/Los_Angeles.
+Logs in `logs/`: `signals.jsonl`, `trades.jsonl`, `trades.csv`, `ticks.jsonl`, `events.jsonl`, `events/skips.jsonl` (entry skips, including `price_floor` and `price_cap`), `state.json`, and `execution_state.json` (intents and open positions). Timestamps are America/New_York (Eastern Time), the `timezone` in `config.toml`, shown with the numeric UTC offset.
 
 ## Tests
 

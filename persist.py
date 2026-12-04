@@ -40,6 +40,8 @@ _SECRET_KEYS = {
     "passphrase",
     "apiKey",
     "api_key",
+    "chainlink_api_key",
+    "chainlinkApiKey",
 }
 
 

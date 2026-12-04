@@ -37,3 +37,6 @@ prob_clip        = 0.002  # clamp fair probs to [clip, 1-clip]
 log_dir          = "logs"
 tick_log_every_s = 5      # model/market snapshot cadence for calibration
 timezone         = "America/New_York"
+
+[feed]
+source = "polybolt"   # polybolt (default) or rtds. Chainlink BTC/USD spot and 60-second TWAP.

@@ -1,0 +1,89 @@
+{
+  "spot_snapshot": {
+    "v": 1,
+    "channel": "price.crypto",
+    "seq": 1,
+    "ts": 1788973000000,
+    "snapshot": true,
+    "payload": {
+      "symbol": "btcusd",
+      "source": "chainlink",
+      "data": [
+        {
+          "timestamp": 1788972880000,
+          "value": 64123.5,
+          "full_accuracy_value": "64123.50000000"
+        },
+        {
+          "timestamp": 1788972881000,
+          "value": 64125.1,
+          "full_accuracy_value": "64125.10000000"
+        }
+      ]
+    }
+  },
+  "spot_live": {
+    "v": 1,
+    "channel": "price.crypto",
+    "seq": 2,
+    "ts": 1788973001000,
+    "payload": {
+      "symbol": "btcusd",
+      "value": 64126.0,
+      "full_accuracy_value": "64126.00000000",
+      "timestamp": 1788973001000,
+      "source": "chainlink"
+    }
+  },
+  "twap_snapshot": {
+    "v": 1,
+    "channel": "price.crypto.twap",
+    "seq": 2,
+    "ts": 1788886175000,
+    "snapshot": true,
+    "payload": {
+      "symbol": "btcusd",
+      "source": "chainlink",
+      "window_seconds": 60,
+      "data": [
+        {
+          "timestamp": 1788886057000,
+          "value": 78788.52564290879,
+          "full_accuracy_value": "78788.525642908795142144"
+        },
+        {
+          "timestamp": 1788886058000,
+          "value": 78788.78657993881,
+          "full_accuracy_value": "78788.786579938813673472"
+        }
+      ]
+    }
+  },
+  "twap_live": {
+    "v": 1,
+    "channel": "price.crypto.twap",
+    "seq": 3,
+    "ts": 1788886177000,
+    "payload": {
+      "symbol": "btcusd",
+      "source": "chainlink",
+      "timestamp": 1788886177000,
+      "window_seconds": 60,
+      "value": 78803.7152610941,
+      "full_accuracy_value": "78803.715261094101516288"
+    }
+  },
+  "twap_empty_snapshot": {
+    "v": 1,
+    "channel": "price.crypto.twap",
+    "seq": 1,
+    "ts": 1788886175000,
+    "snapshot": true,
+    "payload": {
+      "symbol": "btcusd",
+      "source": "chainlink",
+      "window_seconds": 60,
+      "data": []
+    }
+  }
+}

@@ -3,17 +3,20 @@
 
 Paper mode is the default. Live orders are sent only after the operator sets
 live.enabled and POLYBTC_LIVE_CONFIRM=YES on that machine. Public data:
-  * Chainlink BTC/USD spot + TWAP60 via Polymarket RTDS (wss://ws-live-data.polymarket.com)
+  * Chainlink BTC/USD spot + TWAP60 via PolyBolt (wss://ws-live-v2.polymarket.com/ws).
+    [feed] source = "rtds" still selects the legacy RTDS socket.
   * Market discovery via Gamma API (gamma-api.polymarket.com/events?slug=btc-updown-5m-<start>)
   * Order books via CLOB market websocket + REST /book
 Live orders use the official polymarket-client against https://clob.polymarket.com.
 There is no proxy, no geoblock bypass, and no order when eligibility checks fail.
 """
-import argparse, asyncio, json, math, os, signal, sys, time, tomllib
+import argparse, asyncio, json, math, os, random, signal, sys, time, tomllib
 from datetime import datetime
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import aiohttp, websockets
+import feed
 import gates
 import live_exec
 import model
@@ -55,6 +58,9 @@ class State:
         self.spot = {}          # unix sec -> Chainlink spot
         self.twap = {}          # unix sec -> Chainlink TWAP60
         self.last_feed_wall = 0.0
+        self.feed_source = "polybolt"
+        self.feed_status = "starting"
+        self.feed_creds = "no"
         self.markets = {}       # start -> market dict
         self.books = {}         # token -> {"bids":{p:s}, "asks":{p:s}, "t":wall}
         self.positions = []     # open paper trades
@@ -103,6 +109,106 @@ def ingest(topic, pts):
             pass
 
 
+def _all_secrets():
+    return live_exec.secret_values(os.environ) + feed.secret_values(os.environ)
+
+
+def _note_feed_tick(now_wall):
+    if S.last_feed_wall and now_wall - S.last_feed_wall > TC["max_feed_lag_s"]:
+        _taint_gap(S.last_feed_wall, now_wall)
+    S.last_feed_wall = now_wall
+
+
+def _on_polybolt(event):
+    kind = event.get("kind")
+    if kind == "authed":
+        S.feed_status = "authenticated"
+        return
+    if kind == "subscribed":
+        S.feed_status = "subscribed " + str(event.get("channel") or "")
+        jlog("events.jsonl", {"type": "polybolt_subscribed", "channel": event.get("channel"),
+                              "provider": event.get("provider")})
+        return
+    if kind == "error":
+        S.feed_status = str(event.get("code") or "error")
+        jlog("events.jsonl", {"type": "polybolt_error", "code": event.get("code"),
+                              "channel": event.get("channel")})
+        return
+    if kind != "prices" or not event.get("points"):
+        return
+    now_wall = time.time()
+    _note_feed_tick(now_wall)
+    feed.apply_prices(S.spot, S.twap, S.spot_recv, S.twap_recv, event, now_wall)
+    S.feed_status = "live"
+    if event.get("seq_gap") or (event.get("dropped") or 0) > 0:
+        jlog("events.jsonl", {"type": "polybolt_drop", "channel": event.get("channel"),
+                              "dropped": event.get("dropped"), "seq_gap": bool(event.get("seq_gap"))})
+
+
+async def _sleep_interruptible(seconds):
+    remaining = float(seconds)
+    while remaining > 0 and not S.shutdown:
+        step = min(0.5, remaining)
+        await asyncio.sleep(step)
+        remaining -= step
+
+
+async def polybolt_loop():
+    """Chainlink BTC/USD spot and TWAP60 from PolyBolt. No text PING. One subscribe per connection."""
+    rng = random.Random()
+    attempt = 0
+    missing_logged = False
+    while not S.shutdown:
+        persist.load_env_file(os.path.join(HERE, ".env"))
+        S.secrets = _all_secrets()
+        report = feed.credential_report(os.environ)
+        S.feed_creds = report["present"]
+        creds = feed.credentials(os.environ)
+        if creds is None:
+            S.feed_status = feed.credential_status(report)
+            if not missing_logged:
+                jlog("events.jsonl", {"type": "polybolt_credentials_missing",
+                                      "missing": report["missing"], "invalid": report["bad_shape"]})
+                missing_logged = True
+            await _sleep_interruptible(30)
+            continue
+        missing_logged = False
+        S.feed_status = "connecting"
+        result = {"kind": "transient", "status": "disconnected", "close_code": None, "http_status": None, "retry_after": None}
+        try:
+            async with websockets.connect(feed.POLYBOLT_WS, open_timeout=10, ping_interval=None, max_size=2**22) as ws:
+                jlog("events.jsonl", {"type": "polybolt_connected"})
+                S.feed_status = "connected"
+                attempt = 0
+                result = await feed.run_connection(ws, creds, _on_polybolt)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            result = feed.disconnect_result(exc)
+        status = str(result.get("status") or "disconnected")
+        S.feed_status = status
+        jlog("events.jsonl", {"type": "polybolt_disconnected", "status": status,
+                              "close_code": result.get("close_code"), "http_status": result.get("http_status")})
+        if S.shutdown:
+            break
+        delay = feed.reconnect_delay(result.get("kind") or "transient", attempt, rng, result.get("retry_after"))
+        attempt += 1
+        await _sleep_interruptible(delay)
+
+
+async def price_loop():
+    if S.feed_source == "rtds":
+        await rtds_loop()
+        return
+    if S.feed_source == "polybolt":
+        await polybolt_loop()
+        return
+    S.feed_status = "feed.source must be polybolt or rtds"
+    jlog("events.jsonl", {"type": "feed_source_invalid", "source": S.feed_source})
+    while not S.shutdown:
+        await _sleep_interruptible(30)
+
+
 async def rtds_loop():
     while True:
         try:
@@ -123,13 +229,11 @@ async def rtds_loop():
                         if topic not in ("crypto_prices", "crypto_prices_chainlink", "crypto_prices_twap_sixty"):
                             continue
                         now_wall = time.time()
-                        if S.last_feed_wall and now_wall - S.last_feed_wall > TC["max_feed_lag_s"]:
-                            _taint_gap(S.last_feed_wall, now_wall)
                         if "data" in p:
                             ingest(topic, p["data"])
                         elif "value" in p:
                             ingest(topic, [p])
-                        S.last_feed_wall = now_wall
+                        _note_feed_tick(now_wall)
                 finally:
                     pt.cancel()
         except Exception as e:
@@ -290,13 +394,13 @@ def price_to_beat(mk):
     if mk.get("ptb_locked") and mk.get("ptb") is not None:
         return mk["ptb"]
     st = mk["start"]
-    if st in S.twap:
-        fresh = gates.ptb_is_fresh(st, S.twap_recv.get(st), TC["max_feed_lag_s"])
-        mk["ptb"] = S.twap[st]
-        mk["ptb_src"] = "rtds_twap60@start" if fresh else "rtds_twap60_late"
-        mk["ptb_fresh"] = fresh
+    locked = feed.lock_price_to_beat(S.twap, S.twap_recv, st, TC["max_feed_lag_s"], S.feed_source)
+    if locked:
+        mk["ptb"] = locked["ptb"]
+        mk["ptb_src"] = locked["src"]
+        mk["ptb_fresh"] = locked["fresh"]
         mk["ptb_locked"] = True
-        jlog("events.jsonl", {"type": "price_to_beat", "slug": mk["slug"], "ptb": mk["ptb"], "src": mk["ptb_src"], "fresh": fresh})
+        jlog("events.jsonl", {"type": "price_to_beat", "slug": mk["slug"], "ptb": mk["ptb"], "src": mk["ptb_src"], "fresh": locked["fresh"]})
     elif time.time() >= mk["end"] and (mk.get("meta") or {}).get("priceToBeat"):
         mk["ptb"] = float(mk["meta"]["priceToBeat"])
         mk["ptb_src"] = "gamma_priceToBeat"
@@ -690,6 +794,7 @@ async def housekeeping():
                       "eval": {k: v for k, v in snapshot.items() if k != "_sigkey"},
                       "sigma_src": S.sigma_src, "open_positions": S.positions, "realized_pnl": round(S.realized, 4),
                       "n_trades": S.n_trades, "n_wins": S.n_wins, "feed_age_s": round(now - S.last_feed_wall, 1) if S.last_feed_wall else None,
+                      "feed_source": S.feed_source, "feed_status": S.feed_status, "feed_creds": S.feed_creds,
                       "markets": sorted(m["slug"] for m in S.markets.values()), "pid": os.getpid(), "mode": S.mode,
                       "live_reason": S.live_reason, "kill": bool(S.book and S.book.kill), "open_intents": intents}
             persist.atomic_write(os.path.join(LOG, "state.json"), status)
@@ -721,7 +826,14 @@ async def execution_loop():
 
 def configure_runtime():
     persist.load_env_file(os.path.join(HERE, ".env"))
-    S.secrets = live_exec.secret_values(os.environ)
+    S.secrets = _all_secrets()
+    S.feed_source = feed.feed_source(CFG)
+    report = feed.credential_report(os.environ)
+    S.feed_creds = report["present"]
+    if S.feed_source == "polybolt" and report["present"] != "yes":
+        S.feed_status = feed.credential_status(report)
+    elif S.feed_source == "invalid":
+        S.feed_status = "feed.source must be polybolt or rtds"
     S.limits = live_exec.live_config(CFG, os.environ)
     S.book = live_exec.ExecutionBook(os.path.join(LOG, "execution_state.json"), os.path.join(LOG, "KILL"))
     if S.book.load():
@@ -787,7 +899,8 @@ async def main():
     broker = await _arm_live()
     jlog("events.jsonl", {"type": "start", "pid": os.getpid(), "mode": S.mode, "live_reason": S.live_reason,
                           "config_live_enabled": bool((CFG.get("live") or {}).get("enabled", False)),
-                          "restored_open": len(S.positions), "kill": bool(S.book.kill)})
+                          "restored_open": len(S.positions), "kill": bool(S.book.kill),
+                          "feed_source": S.feed_source, "feed_creds": S.feed_creds})
     async with aiohttp.ClientSession(trust_env=False, headers={"User-Agent": "polybtc/1.0"}) as session:
         await bootstrap_sigma(session)
         for pos in list(S.positions):
@@ -804,7 +917,7 @@ async def main():
             except Exception:
                 pass
         tasks = [asyncio.create_task(coro) for coro in (
-            rtds_loop(), coinbase_loop(), discovery_loop(session), book_ws_loop(), book_rest_loop(session),
+            price_loop(), coinbase_loop(), discovery_loop(session), book_ws_loop(), book_rest_loop(session),
             settle_loop(session), housekeeping(), execution_loop())]
         try:
             while not S.shutdown:
@@ -819,6 +932,17 @@ async def main():
                 print("resting-order cancel was requested", flush=True)
 
 
+def _plain_number(value) -> str:
+    """Print a config number without rounding 0.065 to 0.07. At least two decimal places."""
+    text = format(Decimal(str(value)).normalize(), "f")
+    if "." not in text:
+        return text + ".00"
+    whole, frac = text.split(".", 1)
+    if len(frac) < 2:
+        frac = frac.ljust(2, "0")
+    return whole + "." + frac
+
+
 def format_check(cfg, environ, kill_exists: bool, env_file_exists: bool) -> tuple[int, str]:
     """Read local config only. No network, no orders, and no secret values."""
     limits = live_exec.live_config(cfg, environ)
@@ -828,6 +952,8 @@ def format_check(cfg, environ, kill_exists: bool, env_file_exists: bool) -> tupl
         mode = "live_config_ready"
     else:
         mode = "live_blocked"
+    source = feed.feed_source(cfg)
+    report = feed.credential_report(environ)
     lines = [
         f"mode: {mode}",
         f"live.enabled: {str(bool((cfg.get('live') or {}).get('enabled', False))).lower()}",
@@ -837,6 +963,11 @@ def format_check(cfg, environ, kill_exists: bool, env_file_exists: bool) -> tupl
         "POLYBTC_LIVE_CONFIRM: " + ("YES" if str(environ.get("POLYBTC_LIVE_CONFIRM") or "") == live_exec.CONFIRM_VALUE else "not YES"),
         "POLYMARKET_PRIVATE_KEY: " + ("set" if environ.get("POLYMARKET_PRIVATE_KEY") else "missing"),
         "POLYMARKET_WALLET_ADDRESS: " + ("set" if environ.get("POLYMARKET_WALLET_ADDRESS") else "missing"),
+        f"feed.source: {source}",
+        f"feed.creds: {report['present']}",
+        "feed.status: " + (feed.credential_status(report) if source == "polybolt" else (
+            "legacy RTDS (public)" if source == "rtds" else "feed.source must be polybolt or rtds"
+        )),
         "proxy_env: " + ("set" if gates.proxy_env_set(environ) else "unset"),
         "kill_file: " + ("present" if kill_exists else "absent"),
         "env_file: " + ("present" if env_file_exists else "absent"),
@@ -844,13 +975,15 @@ def format_check(cfg, environ, kill_exists: bool, env_file_exists: bool) -> tupl
     ]
     band = gates.trader_band(cfg.get("trader") or {})
     lines.extend([
-        f"min_price: {band['min_price']:.2f}",
-        f"max_price: {band['max_price']:.2f}",
-        f"edge_threshold: {band['edge_threshold']:.2f}",
+        f"min_price: {_plain_number(band['min_price'])}",
+        f"max_price: {_plain_number(band['max_price'])}",
+        f"edge_threshold: {_plain_number(band['edge_threshold'])}",
     ])
     if mode == "live_config_ready":
         lines.append("note: geoblock and closed-only are checked only while bot.py is running; this check did not contact the exchange")
     code = 1 if limits["requested"] and not limits["ready"] else 0
+    if source == "invalid" or (source == "polybolt" and report["present"] != "yes"):
+        code = 1
     return code, "\n".join(lines)
 
 
