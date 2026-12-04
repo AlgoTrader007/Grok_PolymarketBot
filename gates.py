@@ -129,36 +129,110 @@ def window_has_feed_gap(keys, window_start: int, now_s: int, max_gap_s: float) -
     return False
 
 
+# Gamma `version` values this bot will trade. v1 is CTF. v2 is Polymarket
+# Protocol V2 (new markets from 2026-12-01 14:00 ET). Anything else, including
+# v3, stays blocked.
+ACCEPTED_VERSIONS = {"v1", "v2"}
+
+
+def market_version(market: dict) -> str:
+    raw = market.get("version")
+    if raw is None or str(raw).strip() == "":
+        return "v1"
+    return str(raw).strip().lower()
+
+
+def _crypto_config_ok(config: dict, *, required: bool) -> tuple[bool, str]:
+    if not config:
+        return (False, "crypto_config") if required else (True, "ok")
+    asset = str(config.get("asset") or "").lower()
+    duration = str(config.get("duration") or "")
+    lookback = config.get("twapLookbackSeconds")
+    if asset != "btc" or duration != "5m":
+        return False, "crypto_config"
+    try:
+        lookback_s = None if lookback is None else int(lookback)
+    except (TypeError, ValueError):
+        return False, "twap_lookback"
+    if required:
+        if config.get("twapEnabled") is not True:
+            return False, "twap_disabled"
+        if lookback_s != 60:
+            return False, "twap_lookback"
+        return True, "ok"
+    if config.get("twapEnabled") is False:
+        return False, "twap_disabled"
+    if lookback_s is not None and lookback_s != 60:
+        return False, "twap_lookback"
+    return True, "ok"
+
+
+def _resolution_source_ok(source: str, *, required: bool) -> tuple[bool, str]:
+    if not source:
+        return (False, "resolution_source") if required else (True, "ok")
+    lowered = source.lower()
+    if "chain.link" not in lowered or "twap" not in lowered:
+        return False, "resolution_source"
+    # v2 must name the 60-second stream, not only the word "twap".
+    if required and "60" not in lowered:
+        return False, "resolution_source"
+    return True, "ok"
+
+
 def market_rules_ok(market: dict) -> tuple[bool, str]:
-    """BTC 5-minute Chainlink TWAP60 Up/Down only. Anything else is not traded."""
+    """BTC 5-minute Chainlink TWAP60 Up/Down only. Anything else is not traded.
+
+    v1 and v2 are accepted. v2 is accepted only with a BTC 5-minute slug, a
+    300-second window, a Chainlink TWAP60 resolution source, crypto config
+    lookback 60, and both outcome ids. Unknown versions are refused.
+    """
     start = market.get("start")
     slug = market.get("slug") or ""
     if start is None or slug != f"btc-updown-5m-{int(start)}":
         return False, "slug"
     if int(market.get("end") or 0) - int(start) != 300:
         return False, "duration"
-    version = str(market.get("version") or "v1")
-    if version.startswith("v2"):
+    version = market_version(market)
+    if version not in ACCEPTED_VERSIONS:
         return False, "version"
-    source = str(market.get("resolution_source") or "")
-    if source:
-        lowered = source.lower()
-        if "chain.link" not in lowered or "twap" not in lowered:
-            return False, "resolution_source"
-    config = market.get("crypto_config") or {}
-    if config:
-        asset = str(config.get("asset") or "").lower()
-        duration = str(config.get("duration") or "")
-        lookback = config.get("twapLookbackSeconds")
-        if asset != "btc" or duration != "5m":
-            return False, "crypto_config"
-        if config.get("twapEnabled") is False:
-            return False, "twap_disabled"
-        if lookback is not None and int(lookback) != 60:
-            return False, "twap_lookback"
+    source_ok, source_reason = _resolution_source_ok(
+        str(market.get("resolution_source") or ""), required=(version == "v2"),
+    )
+    if not source_ok:
+        return False, source_reason
+    config_ok, config_reason = _crypto_config_ok(
+        market.get("crypto_config") or {}, required=(version == "v2"),
+    )
+    if not config_ok:
+        return False, config_reason
     if not market.get("up") or not market.get("down"):
         return False, "tokens"
     return True, "ok"
+
+
+def fee_rates_conflict(gamma_rate, gamma_exponent, clob_fee) -> bool:
+    """True when CLOB fee details disagree with Gamma's fee schedule.
+
+    The taker rate is `fd.r` (0.05, exponent 1, on BTC 5-minute markets checked
+    2026-12-04). `takerBaseFee`, CLOB `tbf`/`mbf`, and `GET /fee-rate` `base_fee`
+    are 1000 on those markets and are not this rate. Comparing 1000 to 0.05
+    would block every window.
+    """
+    if not isinstance(clob_fee, dict):
+        return False
+    rate = clob_fee.get("r")
+    if rate is None or gamma_rate is None:
+        return False
+    try:
+        if abs(Decimal(str(rate)) - Decimal(str(gamma_rate))) > Decimal("0.0001"):
+            return True
+        exponent = clob_fee.get("e")
+        if exponent is not None and gamma_exponent is not None:
+            if Decimal(str(exponent)) != Decimal(str(gamma_exponent)):
+                return True
+    except Exception:
+        return True
+    return False
 
 
 def geoblock_allows(payload, error: str | None = None) -> tuple[bool, str]:
@@ -224,6 +298,7 @@ def evaluate_entry(
     occupied_side: str | None,
     kill: bool,
     rules_ok: bool,
+    rules_reason: str | None = None,
     accepting,
     live: bool,
     live_entry_allowed: bool,
@@ -254,7 +329,11 @@ def evaluate_entry(
     if kill:
         reasons.append("kill_switch")
     if not rules_ok:
-        reasons.append("market_rules")
+        detail = str(rules_reason or "").strip()
+        if detail and detail != "ok":
+            reasons.append(f"market_rules:{detail}")
+        else:
+            reasons.append("market_rules")
     if feed_gap or not feed_fresh:
         reasons.append("feed_stale")
     if not ptb_fresh:

@@ -46,6 +46,23 @@ def test_fee_matches_published_crypto_formula_and_model():
     assert gates.reference_fee_matches_model()
     assert gates.fee_usd(Decimal("100"), Decimal("0.50"), Decimal("0.07"), Decimal(1)) == Decimal("1.75000")
     assert gates.fee_usd(Decimal("100"), Decimal("0.70"), Decimal("0.07"), Decimal(1)) == Decimal("1.47000")
+    # BTC 5-minute schedule checked 2026-12-04: rate 0.05, exponent 1.
+    # Edge is fair - (ask + fee). The configured band is 0.60 to 0.65, edge 0.065.
+    per = gates.fee_per_share(Decimal("0.62"), Decimal("0.05"), Decimal(1))
+    assert per == Decimal("0.01178")
+    plan = gates.evaluate_entry(**_kw(
+        fair=0.80, asks=[(0.62, 100)], fee_rate=0.05, fee_exp=1,
+        min_price=0.60, max_price=0.65, edge_threshold=0.065,
+    ))
+    assert plan["action"] == "enter"
+    assert abs(plan["fee_per_share"] - float(per)) < 1e-12
+    assert abs(plan["edge"] - (0.80 - 0.62 - float(per))) < 1e-9
+    short = gates.evaluate_entry(**_kw(
+        fair=0.62 + float(per) + 0.064, asks=[(0.62, 100)], fee_rate=0.05, fee_exp=1,
+        min_price=0.60, max_price=0.65, edge_threshold=0.065,
+    ))
+    assert short["action"] == "skip"
+    assert "edge" in short["reasons"]
 
 
 def test_full_stake_enters_when_edge_clears_fees():
@@ -204,7 +221,7 @@ def test_tick_conflict_and_compatible_finer_tick():
 
 
 def test_btc_5m_rules_match_the_live_market_shape():
-    ok, reason = gates.market_rules_ok({
+    shape = {
         "start": 1794335400,
         "end": 1794335700,
         "slug": "btc-updown-5m-1794335400",
@@ -213,13 +230,26 @@ def test_btc_5m_rules_match_the_live_market_shape():
         "crypto_config": {"asset": "btc", "duration": "5m", "twapEnabled": True, "twapLookbackSeconds": 60},
         "up": "1",
         "down": "2",
-    })
+    }
+    ok, reason = gates.market_rules_ok(shape)
     assert ok, reason
-    bad, _ = gates.market_rules_ok({
+    v2_ok, v2_reason = gates.market_rules_ok({**shape, "version": "v2"})
+    assert v2_ok, v2_reason
+    bad, why = gates.market_rules_ok({**shape, "version": "v3"})
+    assert not bad and why == "version"
+    incomplete, why = gates.market_rules_ok({
         "start": 1794335400, "end": 1794335700, "slug": "btc-updown-5m-1794335400",
         "version": "v2", "up": "1", "down": "2",
     })
-    assert not bad
+    assert not incomplete and why == "resolution_source"
+
+
+def test_market_rules_skip_records_the_failed_check():
+    refused = gates.evaluate_entry(**_kw(rules_ok=False, rules_reason="version"))
+    assert "market_rules:version" in refused["reasons"]
+    assert "market_rules" not in refused["reasons"]
+    bare = gates.evaluate_entry(**_kw(rules_ok=False))
+    assert "market_rules" in bare["reasons"]
 
 
 def test_freshness_helpers_reject_backfill_and_holes():

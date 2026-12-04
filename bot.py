@@ -332,26 +332,84 @@ def update_sigma():
 
 
 # ---------------------------------------------------------------- market discovery
+def _id_list(value):
+    """Decimal token ids from a list or from a JSON-encoded array string."""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            value = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(value, (list, tuple)):
+        return None
+    ids = []
+    for item in value:
+        text = str(item).strip()
+        if not text.isdecimal():
+            return None
+        ids.append(text)
+    return ids
+
+
+def outcome_token_ids(market: dict, version) -> tuple[str | None, str | None]:
+    """Up and Down trading ids.
+
+    Protocol V2 orders, books, and subscriptions use `positionIds`. V1 uses
+    `clobTokenIds`. The migration guide says to choose by `version` even when
+    both fields are present. On the BTC 5-minute markets fetched 2026-12-04
+    the two lists were equal; a later split still follows `positionIds`.
+    """
+    outcomes = market.get("outcomes")
+    if isinstance(outcomes, str):
+        try:
+            outcomes = json.loads(outcomes)
+        except json.JSONDecodeError:
+            return None, None
+    if not isinstance(outcomes, list):
+        return None, None
+    try:
+        up_at = outcomes.index("Up")
+        down_at = outcomes.index("Down")
+    except ValueError:
+        return None, None
+    kind = "v1" if version in (None, "") else str(version).strip().lower()
+    raw = market.get("positionIds") if kind == "v2" else market.get("clobTokenIds")
+    ids = _id_list(raw)
+    if not ids or up_at >= len(ids) or down_at >= len(ids) or ids[up_at] == ids[down_at]:
+        return None, None
+    return ids[up_at], ids[down_at]
+
+
+def market_from_gamma(event: dict, start: int) -> dict:
+    """One discovered window. The fee rate is feeSchedule.rate, not takerBaseFee."""
+    market = event["markets"][0]
+    version = market.get("version") or event.get("version")
+    up, down = outcome_token_ids(market, version)
+    schedule = market.get("feeSchedule") or {}
+    if market.get("feesEnabled", True):
+        rate = float(schedule.get("rate", TC["fee_rate_default"]))
+    else:
+        rate = 0.0
+    return {
+        "start": int(start), "end": int(start) + WIN, "slug": event["slug"], "title": event.get("title"),
+        "up": up, "down": down, "fee_rate": rate, "fee_exp": float(schedule.get("exponent", 1)),
+        "meta": event.get("eventMetadata") or {}, "closed": market.get("closed"),
+        "outcomePrices": market.get("outcomePrices"), "accepting": market.get("acceptingOrders"),
+        "tick": market.get("orderPriceMinTickSize"), "min_order_size": market.get("orderMinSize"),
+        "condition_id": market.get("conditionId"), "version": version,
+        "resolution_source": market.get("resolutionSource") or event.get("resolutionSource"),
+        "crypto_config": market.get("cryptoMarketConfig") or {}, "neg_risk": market.get("negRisk"),
+    }
+
+
 async def fetch_event(session, start):
     async with session.get(GAMMA + f"btc-updown-5m-{start}", timeout=aiohttp.ClientTimeout(total=10)) as r:
         evs = await r.json()
     if not evs:
         return None
-    e = evs[0]
-    m = e["markets"][0]
-    outs = json.loads(m["outcomes"]); toks = json.loads(m["clobTokenIds"])
-    fs = m.get("feeSchedule") or {}
-    return {"start": start, "end": start + WIN, "slug": e["slug"], "title": e.get("title"),
-            "up": toks[outs.index("Up")], "down": toks[outs.index("Down")],
-            "fee_rate": float(fs.get("rate", TC["fee_rate_default"])) if m.get("feesEnabled", True) else 0.0,
-            "fee_exp": float(fs.get("exponent", 1)), "meta": e.get("eventMetadata") or {},
-            "closed": m.get("closed"), "outcomePrices": m.get("outcomePrices"),
-            "accepting": m.get("acceptingOrders"), "tick": m.get("orderPriceMinTickSize"),
-            "min_order_size": m.get("orderMinSize"), "condition_id": m.get("conditionId"),
-            "version": m.get("version") or e.get("version"),
-            "resolution_source": m.get("resolutionSource") or e.get("resolutionSource"),
-            "crypto_config": m.get("cryptoMarketConfig") or {},
-            "neg_risk": m.get("negRisk")}
+    return market_from_gamma(evs[0], start)
 
 
 async def discovery_loop(session):
@@ -516,10 +574,12 @@ async def book_rest_loop(session):
                     fee = (info or {}).get("fd") or {}
                     mk["clob_tick"] = info.get("mts")
                     mk["clob_min_size"] = info.get("mos")
-                    if fee.get("r") is not None and abs(float(fee["r"]) - float(mk.get("fee_rate") or 0)) > 0.0001:
+                    # fd.r is the schedule rate. tbf, mbf, and base_fee stay unused.
+                    if gates.fee_rates_conflict(mk.get("fee_rate"), mk.get("fee_exp"), fee):
                         mk["fee_conflict"] = True
                         jlog("events.jsonl", {"type": "anomaly", "kind": "fee_conflict", "slug": mk["slug"],
-                                              "gamma": mk.get("fee_rate"), "clob": fee.get("r")})
+                                              "gamma": mk.get("fee_rate"), "clob": fee.get("r"),
+                                              "gamma_exp": mk.get("fee_exp"), "clob_exp": fee.get("e")})
                     else:
                         mk["fee_conflict"] = False
                     mk["taker_delay"] = bool(info.get("itode"))
@@ -566,6 +626,7 @@ def _venue_min(market, book):
 
 
 # Skip reasons worth a signals.jsonl / skips.jsonl line. price_floor is the ask floor.
+# market_rules:<check> is logged too, including market_rules:version.
 SIGNAL_SKIP_REASONS = (
     "insufficient_depth",
     "opposite_side",
@@ -576,6 +637,14 @@ SIGNAL_SKIP_REASONS = (
     "ptb_stale",
     "book_stale",
 )
+
+
+def skip_worth_logging(reasons) -> bool:
+    for reason in reasons or []:
+        text = str(reason)
+        if text in SIGNAL_SKIP_REASONS or text.startswith("market_rules"):
+            return True
+    return False
 
 
 _last_eval_t = 0.0
@@ -602,6 +671,8 @@ def trader_eval(force=False):
     rules_ok, rules_reason = gates.market_rules_ok(mk)
     if mk.get("fee_conflict"):
         rules_ok = False
+        if rules_reason == "ok":
+            rules_reason = "fee_conflict"
     live_requested = bool(S.limits.get("requested"))
     attempts = int(S.limits.get("max_attempts") or 2)
     ev = {"slug": mk["slug"], "start": mk["start"], "end": mk["end"], "secs_left": round(secs_left, 1), **fair,
@@ -625,7 +696,8 @@ def trader_eval(force=False):
             max_book_age_s=TC["max_book_age_s"], feed_fresh=feed_fresh, ptb_fresh=bool(mk.get("ptb_fresh")),
             feed_gap=feed_gap, secs_left=secs_left, min_secs_left=TC["min_secs_left"], elapsed=elapsed,
             min_secs_elapsed=TC["min_secs_elapsed"], side=side, occupied_side=occupied,
-            kill=S.book.kill_latched(S.limits.get("kill_env", False)), rules_ok=rules_ok, accepting=mk.get("accepting"),
+            kill=S.book.kill_latched(S.limits.get("kill_env", False)), rules_ok=rules_ok,
+            rules_reason=rules_reason, accepting=mk.get("accepting"),
             live=live_requested, live_entry_allowed=bool(S.engine and S.engine.entry_allowed),
             open_cost_usd=S.book.open_cost(), reserved_usd=S.book.reserved_cost(),
             max_open_cost_usd=float(S.limits.get("max_open_cost_usd") or 0),
@@ -644,7 +716,7 @@ def trader_eval(force=False):
                "sigma_ann": round(model.sec_to_ann(S.sigma), 3), "blocked": plan["reasons"], "rules": rules_reason}
         if plan["action"] != "enter":
             key = (cur, side, tuple(plan["reasons"]))
-            notable = plan["reasons"] and any(reason in plan["reasons"] for reason in SIGNAL_SKIP_REASONS)
+            notable = skip_worth_logging(plan["reasons"])
             if notable and S.last_eval.get("_sigkey") != key:
                 jlog("signals.jsonl", sig)
                 S.last_eval["_sigkey"] = key
