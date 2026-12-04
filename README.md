@@ -27,10 +27,10 @@ BTC 5-minute Up/Down markets only (`btc-updown-5m-<unix start>`).
 
 Checked against public data on 2026-11-10 (no order was sent):
 
-* Gamma `feeSchedule` was `rate 0.07`, `exponent 1`, taker only. That matches the published crypto fee `fee = shares × 0.07 × price × (1 − price)`, rounded to 5 decimal pUSD. At 100 shares the fee is $1.75 at 0.50 and $1.47 at 0.70. Makers pay zero. This bot takes liquidity, so the fee applies. `takerBaseFee: 1000` on that payload is not used as the rate.
-* The order book reported `tick_size` 0.01 and `min_order_size` 5. CLOB market info reported `mts` 0.001 and `mos` 5. Prices must fit the coarser 0.01 tick. If those tick sources disagree in a way that is not a multiple, the bot does not send an order.
-* The market version was `v1` (CTF token ids). A `v2` market is not traded.
-* Resolution source: Chainlink BTC/USD 60-second TWAP (`https://data.chain.link/streams/btc-usd-twap-60s-streams`). Up if the final TWAP is greater than or equal to the TWAP at the start. Down otherwise. The bot reads that Chainlink spot and TWAP60 series from PolyBolt (`wss://ws-live-v2.polymarket.com/ws`). Coinbase prices are only a lag nowcast for the unchanged model. They are not the settlement price.
+* The taker fee is `fee = shares × rate × price × (1 − price)` when `feeSchedule.exponent` is 1, rounded to 5 decimal pUSD (docs.polymarket.com/trading/fees). On 2026-11-10 Gamma reported `rate 0.07`. On 2026-12-04 the last v1 window (`btc-updown-5m-1796151300`) and current v2 windows both report `feeSchedule` `{rate: 0.05, exponent: 1, takerOnly: true, rebateRate: 0.2}`. 0.05 is the published BTC 5-minute and 15-minute taker rate. At 100 shares that is $1.25 at 0.50 and $1.20 at 0.60. Makers pay zero. This bot takes liquidity, so the taker fee applies. The edge check is `fair − (ask + fee per share)` with that schedule. `takerBaseFee`, CLOB `tbf`/`mbf`, and `GET /fee-rate` `base_fee` are 1000 on these markets and are not the rate. `rebateRate` 0.2 is a maker rebate fraction, not a reduction of the taker fee. The bot reads `feeSchedule` from Gamma and compares it to CLOB `fd.r` / `fd.e`. `fee_rate_default` in `config.toml` is used only when Gamma omits the rate.
+* The order book on 2026-11-10 reported `tick_size` 0.01 and `min_order_size` 5, while CLOB market info reported `mts` 0.001 and `mos` 5. A live v2 book on 2026-12-04 (`btc-updown-5m-1796365500`) reported `tick_size` 0.01, `min_order_size` 5, and CLOB `mts` 0.01 / `mos` 5. Older resolved v1 and v2 windows still report `mts` 0.001. Prices must fit the coarsest of those ticks. If the tick sources disagree in a way that is not a multiple, the bot does not send an order.
+* Market version `v1` is CTF (`clobTokenIds`). Version `v2` is Polymarket Protocol V2, which started for new crypto markets on 2026-12-01 at 2:00 PM ET (`btc-updown-5m-1796151600`). Trading ids for v2 are `positionIds`. On the BTC 5-minute markets fetched 2026-12-04 those ids matched `clobTokenIds`. A v2 market is traded only when it is still BTC, 5 minutes, 300 seconds, Chainlink BTC/USD TWAP60, with both outcome ids. Any other version, including `v3`, is not traded. A rules skip is logged as `market_rules:<check>`, for example `market_rules:version`.
+* Resolution source: Chainlink BTC/USD 60-second TWAP (`https://data.chain.link/streams/btc-usd-twap-60s-streams`). Up if the final TWAP is greater than or equal to the TWAP at the start. Down otherwise. The bot reads that Chainlink spot and TWAP60 series from PolyBolt (`wss://ws-live-v2.polymarket.com/ws`). Coinbase prices are only a lag nowcast for the unchanged model. They are not the settlement price. A resolved v2 market still reports `closed`, `outcomePrices` of 0 and 1, and `eventMetadata.finalPrice` / `priceToBeat`. Its `resolutionStatus` is `resolved` and `umaResolutionStatus` is empty. Settlement keeps using the outcome prices and those two prices.
 
 ## What a live order actually does
 
@@ -155,7 +155,7 @@ Skip counts, from the same checkout. This reads `logs\events\skips.jsonl` and do
 .\.venv\Scripts\python.exe skip_report.py --day 2026-11-10
 ```
 
-`price_floor` is a best ask below `min_price`. `price_cap` is a best ask above `max_price`. A repeated evaluation of the same window, side, and reason set is one line.
+`price_floor` is a best ask below `min_price`. `price_cap` is a best ask above `max_price`. `market_rules:version` is a market version this bot does not trade. A repeated evaluation of the same window, side, and reason set is one line.
 
 ## Live PnL chart
 

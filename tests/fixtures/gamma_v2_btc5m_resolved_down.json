@@ -1,0 +1,46 @@
+{
+  "slug": "btc-updown-5m-1796361900",
+  "title": "Bitcoin Up or Down - December 4, 12:25AM-12:30AM ET",
+  "version": "v2",
+  "resolutionSource": "https://data.chain.link/streams/btc-usd-twap-60s-streams",
+  "eventMetadata": {
+    "finalPrice": 51623.71739701258,
+    "priceToBeat": 51628.440475768875
+  },
+  "markets": [
+    {
+      "version": "v2",
+      "outcomes": "[\"Up\", \"Down\"]",
+      "outcomePrices": "[\"0\", \"1\"]",
+      "clobTokenIds": "[\"531963946306841547639268484689207888838291216319826067121038904337952145408\", \"531963946306841547639268484689207888838291216319826067121038904337952145409\"]",
+      "feeSchedule": {
+        "exponent": 1,
+        "rate": 0.05,
+        "takerOnly": true,
+        "rebateRate": 0.2
+      },
+      "feesEnabled": true,
+      "takerBaseFee": 1000,
+      "makerBaseFee": 1000,
+      "orderPriceMinTickSize": 0.01,
+      "orderMinSize": 5,
+      "acceptingOrders": false,
+      "closed": true,
+      "resolutionSource": "https://data.chain.link/streams/btc-usd-twap-60s-streams",
+      "cryptoMarketConfig": {
+        "id": "btc-5m-twap-60",
+        "asset": "btc",
+        "duration": "5m",
+        "twapEnabled": true,
+        "twapLookbackSeconds": 60
+      },
+      "conditionId": "0x012d14b76a7555e6f2e781853d0a680a6f000000000000000000000000000000",
+      "negRisk": false,
+      "resolutionStatus": "resolved",
+      "positionIds": [
+        "531963946306841547639268484689207888838291216319826067121038904337952145408",
+        "531963946306841547639268484689207888838291216319826067121038904337952145409"
+      ]
+    }
+  ]
+}

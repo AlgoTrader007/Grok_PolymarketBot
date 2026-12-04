@@ -1,0 +1,56 @@
+{
+  "v1_resolved": {
+    "fd": {
+      "r": 0.05,
+      "e": 1,
+      "to": true
+    },
+    "mts": 0.001,
+    "mos": 5,
+    "tbf": 1000,
+    "mbf": 1000,
+    "v": "v1",
+    "itode": true,
+    "fee_rate": {
+      "base_fee": 1000
+    }
+  },
+  "v2_resolved": {
+    "fd": {
+      "r": 0.05,
+      "e": 1,
+      "to": true
+    },
+    "mts": 0.001,
+    "mos": 5,
+    "tbf": 1000,
+    "mbf": 1000,
+    "v": "v2",
+    "itode": true,
+    "fee_rate": {
+      "base_fee": 1000
+    }
+  },
+  "v2_live": {
+    "fd": {
+      "r": 0.05,
+      "e": 1,
+      "to": true
+    },
+    "mts": 0.01,
+    "mos": 5,
+    "tbf": 1000,
+    "mbf": 1000,
+    "v": "v2",
+    "itode": true,
+    "fee_rate": {
+      "base_fee": 1000
+    },
+    "book": {
+      "tick_size": "0.01",
+      "min_order_size": "5",
+      "neg_risk": false,
+      "version": "v2"
+    }
+  }
+}
