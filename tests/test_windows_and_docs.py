@@ -50,9 +50,9 @@ def test_python_commands_replace_shell_scripts():
     assert "POLYBTC_LIVE_CONFIRM=YES" not in example
     config = (ROOT / "config.toml").read_text(encoding="utf-8")
     assert "enabled = false" in config
-    assert "min_price        = 0.30" in config
+    assert "min_price        = 0.60" in config
     assert "max_price        = 0.65" in config
-    assert "edge_threshold   = 0.05" in config
+    assert "edge_threshold   = 0.065" in config
     assert "max_price        = 0.70" not in config
     assert "price_floor" in readme
     assert "Exactly 0.30 and exactly 0.65 are inside the band" in readme
@@ -74,9 +74,11 @@ def test_check_and_kill_commands_do_not_trade(tmp_path):
         kill_exists=False,
         env_file_exists=False,
     )
-    assert code == 0
+    assert code == 1
     assert "mode: paper" in text
     assert "orders: not sent" in text
+    assert "feed.source: polybolt" in text
+    assert "feed.creds: no" in text
     assert secret not in text
     assert proxy not in text
     blocked, blocked_text = bot.format_check(

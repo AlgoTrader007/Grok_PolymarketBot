@@ -22,27 +22,29 @@ def test_code_and_config_defaults_keep_a_five_cent_edge():
     text = (root / "config.toml").read_text(encoding="utf-8")
     import tomllib
     trader = tomllib.loads(text)["trader"]
-    assert trader["min_price"] == 0.30
+    assert trader["min_price"] == 0.60
     assert trader["max_price"] == 0.65
-    assert trader["edge_threshold"] == 0.05
+    assert trader["edge_threshold"] == 0.065
     assert tomllib.loads(text)["live"]["enabled"] is False
 
 
 def test_check_prints_the_band_and_stays_in_paper():
     import bot
-    assert bot.TC["min_price"] == 0.30
+    assert bot.TC["min_price"] == 0.60
     assert bot.TC["max_price"] == 0.65
-    assert bot.TC["edge_threshold"] == 0.05
+    assert bot.TC["edge_threshold"] == 0.065
     assert bot.CFG["live"]["enabled"] is False
     assert "price_floor" in bot.SIGNAL_SKIP_REASONS
     assert skip_report.RELATIVE_LOG.replace("\\", "/") == "events/skips.jsonl"
     code, text = bot.format_check(bot.CFG, {}, kill_exists=False, env_file_exists=False)
-    assert code == 0
+    assert code == 1
     assert "mode: paper" in text
     assert "orders: not sent" in text
-    assert "min_price: 0.30" in text
+    assert "feed.source: polybolt" in text
+    assert "feed.creds: no" in text
+    assert "min_price: 0.60" in text
     assert "max_price: 0.65" in text
-    assert "edge_threshold: 0.05" in text
+    assert "edge_threshold: 0.065" in text
 
 
 def test_skip_report_counts_price_floor_and_price_cap(tmp_path, capsys):
@@ -212,7 +214,7 @@ def test_paper_and_live_share_the_floor_and_the_cap(monkeypatch):
         assert len(floor_logs) == 1
         assert floor_logs[0]["ask"] == 0.22
         assert floor_logs[0]["reasons"] == ["price_floor"]
-        assert floor_logs[0]["min_price"] == 0.30
+        assert floor_logs[0]["min_price"] == 0.60
         assert floor_logs[0]["max_price"] == 0.65
         assert len(cap_logs) == 1
         assert cap_logs[0]["ask"] == 0.80
@@ -220,10 +222,10 @@ def test_paper_and_live_share_the_floor_and_the_cap(monkeypatch):
         assert len([rec for name, rec in logs if name == skip_report.RELATIVE_LOG and rec.get("reason") == "price_floor"]) == 1
 
         fair["p_up"] = 0.80
-        arm(0.45)
+        arm(0.62)
         bot.trader_eval(force=True)
         assert len(book.paper) == 1
-        assert book.paper[0]["best_ask"] == 0.45
+        assert book.paper[0]["best_ask"] == 0.62
         assert book.live == []
 
         book.paper.clear()
