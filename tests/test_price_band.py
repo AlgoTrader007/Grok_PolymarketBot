@@ -157,6 +157,12 @@ def test_paper_and_live_share_the_floor_and_the_cap(monkeypatch):
     logs = []
     monkeypatch.setattr(bot, "jlog", lambda name, rec: logs.append((name, rec)))
     monkeypatch.setattr(bot.time, "time", lambda: 1_699_999_830.0)
+    # Configured band (min_price 0.60, edge 0.065) and the fixed size_usd stake.
+    # The ladder is off, so this path does not compound.
+    monkeypatch.setattr(bot, "LADDER", None)
+    assert bot.TC["min_price"] == 0.60
+    assert bot.TC["edge_threshold"] == 0.065
+    assert bot.current_stake() == float(bot.TC["size_usd"])
     fair = {"p_up": 0.90}
 
     def fake_fair(_mk):
@@ -226,6 +232,8 @@ def test_paper_and_live_share_the_floor_and_the_cap(monkeypatch):
         bot.trader_eval(force=True)
         assert len(book.paper) == 1
         assert book.paper[0]["best_ask"] == 0.62
+        assert book.paper[0]["stake_usd"] == float(bot.TC["size_usd"])
+        assert abs(book.paper[0]["cost_usd"] - float(bot.TC["size_usd"])) < 0.02
         assert book.live == []
 
         book.paper.clear()
@@ -250,6 +258,7 @@ def test_paper_and_live_share_the_floor_and_the_cap(monkeypatch):
         assert len(book.live) == 1
         assert book.live[0]["limit_price"] == 0.65
         assert book.live[0]["side"] == "Up"
+        assert book.live[0]["stake_usd"] == float(bot.TC["size_usd"])
     finally:
         bot.S.book = saved["book"]
         bot.S.markets = saved["markets"]

@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 import aiohttp, websockets
 import feed
 import gates
+import ladder
 import live_exec
 import model
 import persist
@@ -30,6 +31,59 @@ TC, SC, AC = CFG["trader"], CFG["scout"], CFG["app"]
 TZ = ZoneInfo(AC["timezone"])
 LOG = os.path.join(HERE, AC["log_dir"])
 os.makedirs(LOG, exist_ok=True)
+# Compounded profits ladder (off unless [ladder] enabled = true). See ladder.py.
+LADDER = ladder.Ladder(CFG.get("ladder"), LOG) if (CFG.get("ladder") or {}).get("enabled") else None
+_ladder_last = {"state": None, "stake": None, "applied": None, "clamp": None}
+
+
+def _ladder_mode() -> str:
+    """paper or live. live_blocked still counts live rows when the CSV records mode."""
+    mode = str(getattr(S, "mode", "paper") or "paper")
+    if mode.startswith("live"):
+        return "live"
+    return "paper"
+
+
+def open_cost_cap() -> float:
+    """Configured open-cost cap. A larger ladder rung cannot raise it."""
+    configured = float(S.limits.get("max_open_cost_usd") or 0)
+    if LADDER is None:
+        return configured
+    proposed = float(LADDER.open_cost_limit(configured))
+    if proposed > configured:
+        return configured
+    return proposed
+
+
+def current_stake() -> float:
+    """Stake for the next entry: the ladder's when enabled, else the fixed size_usd.
+
+    The stake is also clamped to the open-cost cap. The cap itself is not raised.
+    """
+    if LADDER is None:
+        return float(TC["size_usd"])
+    decision = LADDER.refresh(_ladder_mode())
+    stake = float(decision["stake_usd"])
+    cap = open_cost_cap()
+    clamped = bool(cap > 0 and stake > cap)
+    if clamped:
+        stake = cap
+    signature = (decision.get("state"), float(decision["stake_usd"]), stake, clamped)
+    last = (
+        _ladder_last.get("state"), _ladder_last.get("stake"),
+        _ladder_last.get("applied"), _ladder_last.get("clamp"),
+    )
+    decision["applied_stake_usd"] = stake
+    decision["clamped_to_open_cost"] = clamped
+    decision["max_open_cost_usd"] = cap
+    if signature != last:
+        _ladder_last.update(
+            state=decision.get("state"), stake=float(decision["stake_usd"]),
+            applied=stake, clamp=clamped,
+        )
+        jlog("events.jsonl", {"type": "ladder", **decision})
+    return stake
+
 
 GAMMA = "https://gamma-api.polymarket.com/events?slug="
 CLOB_BOOK = "https://clob.polymarket.com/book?token_id="
@@ -681,6 +735,7 @@ def trader_eval(force=False):
     window_reasons = []
     # One band for both sides. Paper (record_paper) and live (begin_intent) share this gate.
     band = gates.trader_band(TC)
+    stake = current_stake()
     for side, token, side_fair in (("Up", mk["up"], fair["p_up"]), ("Down", mk["down"], 1 - fair["p_up"])):
         book = S.books.get(token) or {}
         asks = sorted((book.get("asks") or {}).items())
@@ -690,7 +745,7 @@ def trader_eval(force=False):
         plan = gates.evaluate_entry(
             fair=side_fair, asks=asks, fee_rate=mk["fee_rate"], fee_exp=mk["fee_exp"],
             max_price=band["max_price"], min_price=band["min_price"], edge_threshold=band["edge_threshold"],
-            size_usd=TC["size_usd"],
+            size_usd=stake,
             min_shares=TC["min_shares"], tick=_venue_tick(mk, book), min_order_size=_venue_min(mk, book),
             book_age_s=(now - book["t"]) if book.get("t") else None, book_exchange_age_s=exch_age,
             max_book_age_s=TC["max_book_age_s"], feed_fresh=feed_fresh, ptb_fresh=bool(mk.get("ptb_fresh")),
@@ -700,7 +755,7 @@ def trader_eval(force=False):
             rules_reason=rules_reason, accepting=mk.get("accepting"),
             live=live_requested, live_entry_allowed=bool(S.engine and S.engine.entry_allowed),
             open_cost_usd=S.book.open_cost(), reserved_usd=S.book.reserved_cost(),
-            max_open_cost_usd=float(S.limits.get("max_open_cost_usd") or 0),
+            max_open_cost_usd=open_cost_cap(),
         )
         ev["sides"][side] = {
             "fair": side_fair, "ask": plan["best_ask"], "ask_size": plan["best_ask_size"], "bid": max(book["bids"]) if book.get("bids") else None,
@@ -713,7 +768,8 @@ def trader_eval(force=False):
                "fillable_shares": round(plan["shares"], 4), "fillable_usd": round(plan["cost_usd"], 4),
                "secs_left": round(secs_left, 1), "feed_lag": round(now - fair["data_ts"], 2),
                "spot": fair["spot"], "twap": fair["twap"], "price_to_beat": fair["K"], "method": fair["method"],
-               "sigma_ann": round(model.sec_to_ann(S.sigma), 3), "blocked": plan["reasons"], "rules": rules_reason}
+               "sigma_ann": round(model.sec_to_ann(S.sigma), 3), "blocked": plan["reasons"], "rules": rules_reason,
+               "stake_usd": stake}
         if plan["action"] != "enter":
             key = (cur, side, tuple(plan["reasons"]))
             notable = skip_worth_logging(plan["reasons"])
@@ -721,17 +777,28 @@ def trader_eval(force=False):
                 jlog("signals.jsonl", sig)
                 S.last_eval["_sigkey"] = key
             if notable and S.skip_logged.get(side) != key:
-                jlog(skip_report.RELATIVE_LOG, skip_report.record(
+                skip = skip_report.record(
                     mk["slug"], side, plan, band["min_price"], band["max_price"],
-                ))
+                )
+                skip["stake_usd"] = stake
+                jlog(skip_report.RELATIVE_LOG, skip)
                 S.skip_logged[side] = key
+            if LADDER is not None:
+                blocked_rung = [item for item in plan["reasons"] if item in ("insufficient_depth", "exposure_cap")]
+                rung_key = (cur, side, tuple(blocked_rung), stake)
+                if blocked_rung and S.skip_logged.get(("ladder", side)) != rung_key:
+                    S.skip_logged[("ladder", side)] = rung_key
+                    jlog("events.jsonl", {
+                        "type": "ladder", "event": "skip", "slug": mk["slug"], "side": side,
+                        "stake_usd": stake, "reasons": blocked_rung, "max_open_cost_usd": open_cost_cap(),
+                    })
             window_reasons.extend(plan["reasons"])
             continue
         jlog("signals.jsonl", sig)
         if live_requested:
             intent = S.book.begin_intent({
                 "slug": mk["slug"], "start": cur, "end": mk["end"], "side": side, "token_id": token,
-                "condition_id": mk.get("condition_id"), "stake_usd": TC["size_usd"], "limit_price": plan["limit_price"],
+                "condition_id": mk.get("condition_id"), "stake_usd": stake, "limit_price": plan["limit_price"],
                 "fee_rate": mk["fee_rate"], "fee_exp": mk["fee_exp"], "fair_prob": round(side_fair, 4),
                 "edge": round(plan["net_edge"], 4), "price_to_beat": fair["K"], "secs_left": round(secs_left, 1),
                 "sigma_ann": round(model.sec_to_ann(S.sigma), 3), "entry_time_la": la(now),
@@ -739,7 +806,7 @@ def trader_eval(force=False):
             if intent:
                 S.pending_submits.append(intent["id"])
                 jlog("trades.jsonl", {"type": "live_intent", "id": intent["id"], "slug": mk["slug"], "side": side,
-                                      "limit_price": plan["limit_price"], "stake_usd": TC["size_usd"]})
+                                      "limit_price": plan["limit_price"], "stake_usd": stake})
             continue
         shares = plan["shares"]
         pos = {"slug": mk["slug"], "start": cur, "end": mk["end"], "side": side, "shares": round(shares, 4),
@@ -747,7 +814,7 @@ def trader_eval(force=False):
                "fee_usd": round(plan["fee_usd"], 5), "fee_per_share": round(plan["fee_usd"] / shares, 5),
                "fair_prob": round(side_fair, 4), "edge": round(plan["net_edge"], 4), "price_to_beat": fair["K"],
                "entry_ts": now, "entry_time_la": la(now), "secs_left_at_entry": round(secs_left, 1),
-               "sigma_ann": round(model.sec_to_ann(S.sigma), 3), "partial": False}
+               "sigma_ann": round(model.sec_to_ann(S.sigma), 3), "partial": False, "stake_usd": stake}
         S.book.record_paper(pos)
         _sync()
         left = shares
@@ -868,7 +935,8 @@ async def housekeeping():
                       "n_trades": S.n_trades, "n_wins": S.n_wins, "feed_age_s": round(now - S.last_feed_wall, 1) if S.last_feed_wall else None,
                       "feed_source": S.feed_source, "feed_status": S.feed_status, "feed_creds": S.feed_creds,
                       "markets": sorted(m["slug"] for m in S.markets.values()), "pid": os.getpid(), "mode": S.mode,
-                      "live_reason": S.live_reason, "kill": bool(S.book and S.book.kill), "open_intents": intents}
+                      "live_reason": S.live_reason, "kill": bool(S.book and S.book.kill), "open_intents": intents,
+                      "ladder": LADDER.current if LADDER is not None else None}
             persist.atomic_write(os.path.join(LOG, "state.json"), status)
         except Exception as exc:
             try:
@@ -1051,6 +1119,18 @@ def format_check(cfg, environ, kill_exists: bool, env_file_exists: bool) -> tupl
         f"max_price: {_plain_number(band['max_price'])}",
         f"edge_threshold: {_plain_number(band['edge_threshold'])}",
     ])
+    lad = cfg.get("ladder") or {}
+    if lad.get("enabled"):
+        lset = ladder.settings(lad)
+        hard = float(lset["max_stake_usd"])
+        top = min(float(lset["rungs"][-1]), hard)
+        lines.append(
+            f"ladder: on, start ${lset['start_bankroll']:,.0f}, risk {lset['risk_pct']:.1%}, "
+            f"stake ${lset['rungs'][0]:.0f}-${top:.0f}, max stake ${hard:.0f}, adapts on last {lset['window_trades']}"
+        )
+    else:
+        fixed = float((cfg.get("trader") or {}).get("size_usd", 15))
+        lines.append(f"ladder: off, fixed stake ${fixed:.0f}")
     if mode == "live_config_ready":
         lines.append("note: geoblock and closed-only are checked only while bot.py is running; this check did not contact the exchange")
     code = 1 if limits["requested"] and not limits["ready"] else 0

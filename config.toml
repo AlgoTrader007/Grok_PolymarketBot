@@ -3,9 +3,9 @@
 # One direction per window is always enforced. entries_per_side cannot enable both sides.
 [trader]
 edge_threshold   = 0.065   # fair_prob - (ask + fee_per_share) must reach this on every share bought
-min_price        = 0.60   # best ask below this is skipped (price_floor); exactly 0.30 is allowed
+min_price        = 0.60   # best ask below this is skipped (price_floor); exactly 0.60 is allowed
 max_price        = 0.65   # never pay more than 65c per share; exactly 0.65 is allowed
-size_usd         = 15.0   # full stake required on the displayed book; thin books are skipped
+size_usd         = 15.0   # full stake required on the displayed book while [ladder] is off; thin books are skipped
 min_shares       = 5      # floor; the live book minimum is also required and can be higher
 min_secs_left    = 10     # no entries in the last N seconds
 min_secs_elapsed = 3      # wait until the window has opened
@@ -13,6 +13,25 @@ max_feed_lag_s   = 6      # Chainlink data older than this, or a longer hole in 
 max_book_age_s   = 30     # book older than this blocks entry
 entries_per_side = 1      # retained for old configs; the bot still allows only one side per window
 fee_rate_default = 0.07   # crypto taker rate used only when Gamma omits feeSchedule.rate
+
+[ladder]
+# Compounded profits ladder (ladder.py). Off by default: the stake stays size_usd.
+# Set enabled = true to paper-trade the ladder first. Leave [live] enabled = false.
+# bankroll = start_bankroll + realized PnL of official settlements since the ladder start.
+# The stake never exceeds max_stake_usd, the bankroll, or max_open_cost_usd.
+enabled            = false
+start_bankroll     = 2000.0   # pUSD the ladder treats as the starting bankroll
+risk_pct           = 0.03     # a rung is reached when bankroll >= stake / risk_pct
+rungs              = [15, 20, 25, 30, 40, 50, 60, 75, 100, 125, 150, 200, 250]
+max_stake_usd      = 250      # hard cap; the stake never exceeds this
+window_trades      = 50       # rolling window the ladder adapts on
+warmup_trades      = 30       # minimum stake until this many official settlements
+target_win_rate    = 0.70     # below this over the window: half risk
+probation_win_rate = 0.66     # below this, or no edge in the window: minimum stake only
+kelly_fraction     = 0.25     # risk never exceeds this fraction of Kelly measured on the window
+dd_half            = 0.20     # drawdown from bankroll peak: half risk
+dd_probation       = 0.30     # drawdown from bankroll peak: minimum stake only
+start_time         = ""       # ISO time to count from; empty = first start (logs/ladder_start.json)
 
 [live]
 enabled = false                 # must also set POLYBTC_LIVE_CONFIRM=YES in the local environment
