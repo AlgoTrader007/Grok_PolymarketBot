@@ -50,6 +50,37 @@ Unavoidable exchange behavior, from the current order docs:
 
 Open cost of unsettled fills, plus the stake reserved by an in-flight intent, cannot exceed `max_open_cost_usd` (75). One window still cannot exceed the $15 stake.
 
+## Compounded profits ladder
+
+`[ladder]` in `config.toml` is off by default (`enabled = false`). While it is off, every entry uses the fixed `[trader] size_usd` stake ($15), and `python bot.py --check` prints `ladder: off`. Turning the ladder on does not turn live trading on and does not send an order.
+
+Enable it in paper first. Set `enabled = true` under `[ladder]`, leave `[live] enabled = false`, then check and run:
+
+```text
+python bot.py --check
+python -u bot.py
+```
+
+`--check` then prints `ladder: on` with the starting bankroll, the risk, and the stake range. It still prints `mode: paper` and `orders: not sent`.
+
+When the ladder is on, `ladder.py` replaces `size_usd` with a stake taken from the bankroll:
+
+* bankroll = `start_bankroll` (2000) plus the realized PnL of official settlements entered at or after the ladder start
+* official means `settlement.row_is_official`: result `WIN` or `LOSS`, and `settle_source` one of `gamma_official`, `gamma_outcome_prices`, or `gamma_final_price`. `UNKNOWN` rows and feed-only observations are not counted and are not a loss
+* the stake is the highest rung whose bankroll threshold (rung / `risk_pct`) has been reached. `risk_pct` is 0.03. The rungs are 15, 20, 25, 30, 40, 50, 60, 75, 100, 125, 150, 200, and 250. The stake steps up as profits compound and steps back down when the bankroll falls below a rung
+* the stake never exceeds `max_stake_usd` (250) and never exceeds the bankroll
+* the open-cost cap stays the configured `max_open_cost_usd` (150 in `config.toml`). The ladder does not raise it. If the rung is larger than that cap, the stake is clamped down to the cap and the clamp is written to `logs/events.jsonl`. If open cost plus that stake still does not fit, the window is skipped and logged. The stake is not cut down to the leftover room
+* the gates still require the displayed book to fill the whole stake. A rung the book cannot fill skips the window (`insufficient_depth`) and is logged. The stake is not cut down to the size sitting on the book
+* the first `warmup_trades` (30) official settlements use the minimum rung only
+* on the last `window_trades` (50) settlements, a win rate below `target_win_rate` (0.70) halves the risk. A win rate below `probation_win_rate` (0.66), or a mean return that is not positive, drops the stake to the minimum rung until that window recovers. Risk never exceeds `kelly_fraction` (0.25) of the Kelly fraction measured on the window
+* drawdown from the bankroll peak of `dd_half` (0.20) halves the risk. Drawdown of `dd_probation` (0.30) drops to the minimum rung
+
+`trades.csv` does not record whether a row was paper or live. `settlement.CSV_FIELDS` has no `mode` column, so the ladder cannot tell those rows apart and counts every official row in the file toward one bankroll. Keep a paper log and a live log in separate folders if those bankrolls must not mix. If a row does carry `mode` of `paper` or `live`, only rows for the mode the process is in are counted (`live_blocked` counts as live).
+
+The start time is `start_time` when that value is set. When it is empty, the first start is saved in `logs/ladder_start.json`. Delete that file to count again from `start_bankroll`. A change of ladder state or stake is appended to `logs/events.jsonl` with `type` `ladder`, and the latest decision is the `ladder` object in `logs/state.json`.
+
+The ask band is unchanged: it is still `[trader] min_price`, `max_price`, and `edge_threshold`. The ladder only changes the stake size.
+
 ## Settlement
 
 A position stays open until Gamma reports an official result: a closed market whose `outcomePrices` are 0 and 1, and/or `eventMetadata.finalPrice` compared with `priceToBeat`. If those two official signals disagree, the position stays open. A missing close is not a loss. The Chainlink print at the end of the window is logged as a provisional observation and is not the PnL.
@@ -265,6 +296,7 @@ Leave the kill file in place if the next start must not enter. Remove it first w
 |---|---|
 | `model.py` | Unchanged fair P(Up). Driftless GBM with a 60-second TWAP. |
 | `bot.py` | Public feeds, gates, paper entries, official settlement, live submit loop |
+| `ladder.py` | Compounded stake from official settlements. Off unless `[ladder] enabled` is true |
 | `feed.py` | PolyBolt Chainlink BTC/USD spot and TWAP60. Legacy RTDS stays selectable |
 | `gates.py` | Edge, ask floor, ask cap, tick, depth, staleness, one-side, and geoblock decisions |
 | `live_exec.py` | Official SDK adapter, durable intents, reconcile, cancel |
@@ -277,6 +309,6 @@ Logs in `logs/`: `signals.jsonl`, `trades.jsonl`, `trades.csv`, `ticks.jsonl`, `
 
 ## Tests
 
-`python -m pytest -q` covers config and geoblock refusal, the 0.30 ask floor, the 0.65 ask cap, the unchanged 0.05 edge, stake, stale data, both-side blocking, partial and rejected and ambiguous submits, duplicate prevention across a restart, official settlement retry, skip-reason counts, and the Python-only command docs. The order API is mocked. GitHub Actions runs that suite on `windows-latest` and `ubuntu-latest` with Python 3.12.
+`python -m pytest -q` covers config and geoblock refusal, the 0.30 ask floor, the 0.65 ask cap, the unchanged 0.05 edge, stake, stale data, both-side blocking, partial and rejected and ambiguous submits, duplicate prevention across a restart, official settlement retry, skip-reason counts, the compounded profits ladder (off by default; official rows, stake cap, and open-cost cap), and the Python-only command docs. The order API is mocked. GitHub Actions runs that suite on `windows-latest` and `ubuntu-latest` with Python 3.12.
 
 Not tested, on purpose: no funded account, no real order, no cancel against the production CLOB, no live geoblock pass from an allowed country, and no claim that the model would have made money. A FAK partial caused by the book moving is implemented and mocked; the production matching engine was not exercised.
