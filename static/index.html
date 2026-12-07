@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>polybtc dashboard</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="mark">poly<span>btc</span></div>
+        <div class="sub" id="config-mode">paper by default</div>
+      </div>
+      <div class="top-meta">
+        <div class="clock" id="clock">Eastern Time</div>
+        <label class="switch"><input id="live-toggle" type="checkbox" checked> Live</label>
+        <button class="ghost solid" id="refresh" type="button">Refresh</button>
+      </div>
+    </header>
+
+    <div class="controls">
+      <div class="presets" id="presets" role="group" aria-label="Date range"></div>
+      <label class="dates">From <input id="start" type="date" aria-label="Start date"> to <input id="end" type="date" aria-label="End date"></label>
+      <label class="group">Group
+        <select id="group" aria-label="Group results">
+          <option value="hour">Hour</option>
+          <option value="day">Day</option>
+          <option value="week">Week</option>
+          <option value="month">Month</option>
+        </select>
+      </label>
+    </div>
+
+    <div id="banners" class="banners">
+      <div class="banner">Loading logs. This page does not place orders.</div>
+    </div>
+
+    <section class="section" id="live">
+      <div class="section-head">
+        <h2>Live</h2>
+        <div class="hint">Same picture as view.py. Refresh can be turned off.</div>
+      </div>
+      <div id="live-body"></div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Performance</h2>
+        <div class="hint" id="range-label">Official settlements only · Eastern Time</div>
+      </div>
+      <div class="kpi-grid" id="kpis"></div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Charts</h2>
+        <div class="hint" id="chart-note">Click a bar or a calendar day to open that range.</div>
+      </div>
+      <div class="chart-grid">
+        <article class="card chart-card wide">
+          <h3>Cumulative PnL and drawdown</h3>
+          <div id="chart-cum" class="chart tall"></div>
+        </article>
+        <article class="card chart-card">
+          <h3>PnL per period</h3>
+          <div id="chart-pnl" class="chart"></div>
+        </article>
+        <article class="card chart-card">
+          <h3>Win rate per period</h3>
+          <div id="chart-win" class="chart"></div>
+        </article>
+        <article class="card chart-card">
+          <h3>Trades per period</h3>
+          <div id="chart-trades" class="chart"></div>
+        </article>
+        <article class="card chart-card">
+          <h3>Stake over time</h3>
+          <div id="chart-stake" class="chart"></div>
+        </article>
+        <article class="card chart-card wide">
+          <h3>Daily PnL</h3>
+          <div id="chart-heat" class="chart"></div>
+        </article>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Breakdowns</h2>
+        <div class="hint">Entry hour and weekday use the entry time. Other buckets use the settlement.</div>
+      </div>
+      <div class="break-grid" id="breakdowns"></div>
+    </section>
+
+    <section class="section" id="skip-section">
+      <div class="section-head">
+        <h2>Skips</h2>
+        <div class="hint">Reasons from logs/events.jsonl and logs/events/skips.jsonl. Same codes as skip_report.py.</div>
+      </div>
+      <div id="skips"></div>
+    </section>
+
+    <section class="section" id="trades">
+      <div class="section-head">
+        <h2>Trades</h2>
+        <div class="filters">
+          <label class="search"><input id="q" type="search" placeholder="Search slug" aria-label="Search slug"></label>
+          <label class="filter">Side
+            <select id="side" aria-label="Filter side">
+              <option value="">All</option>
+              <option value="Up">Up</option>
+              <option value="Down">Down</option>
+            </select>
+          </label>
+          <label class="filter">Result
+            <select id="result" aria-label="Filter result">
+              <option value="">All</option>
+              <option value="WIN">Win</option>
+              <option value="LOSS">Loss</option>
+              <option value="UNKNOWN">Unknown</option>
+            </select>
+          </label>
+          <label class="switch"><input id="official" type="checkbox" checked> Official only</label>
+          <label class="filter">Rows
+            <select id="page-size" aria-label="Page size">
+              <option value="25">25</option>
+              <option value="50" selected>50</option>
+              <option value="100">100</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <div class="card" id="trade-table"></div>
+    </section>
+
+    <p class="foot">Read-only. Does not place orders. Times are America/New_York. Realized PnL uses official Gamma settlements only. Run with <code>python dashboard.py</code>.</p>
+  </div>
+  <noscript><p class="banner">This dashboard needs JavaScript. It still does not place orders.</p></noscript>
+  <script src="/static/vendor/echarts.min.js"></script>
+  <script type="module" src="/static/js/main.js"></script>
+</body>
+</html>
