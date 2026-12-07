@@ -8,6 +8,8 @@ check refuse new orders. This module does not read secrets from the repository.
 from __future__ import annotations
 
 import asyncio
+import logging
+import sqlite3
 import time
 import uuid
 from decimal import Decimal
@@ -16,6 +18,7 @@ from pathlib import Path
 import gates
 import persist
 import settlement
+import trade_store
 
 CONFIRM_VALUE = "YES"
 LIVE_ENV_NAMES = (
@@ -313,14 +316,17 @@ class ExecutionBook:
         }
         self.positions.append(position)
         self.save()
+        trade_store.upsert_position(self.path.parent, position)
         return position
 
     def record_paper(self, position: dict) -> dict:
         position = dict(position)
+        # This function is only the path that does not send an order.
         position["mode"] = "paper"
         position["settlement"] = "unresolved"
         self.positions.append(position)
         self.save()
+        trade_store.upsert_position(self.path.parent, position)
         return position
 
     def settle_official(self, position: dict, outcome: str, final_price, source: str, settle_time_la: str) -> dict | None:
@@ -329,8 +335,15 @@ class ExecutionBook:
             return None
         key = settlement.position_key(position)
         self.positions = [item for item in self.positions if settlement.position_key(item) != key]
+        # Keep the mode from entry. A live fill is already mode live. Do not
+        # fill a blank with paper: an exchange id stays live, and anything
+        # still unidentified stays unknown.
+        mode = settlement.normalize_mode(position.get("mode"))
+        if mode not in ("paper", "live"):
+            mode = settlement.classify_legacy_mode(position)
         row = {
             **position,
+            "mode": mode,
             "settle_time_la": settle_time_la,
             "final_price": final_price,
             "result": pnl["result"],
@@ -340,8 +353,16 @@ class ExecutionBook:
         self.realized = round(self.realized + pnl["pnl_usd"], 4)
         self.n_trades += 1
         self.n_wins += int(pnl["win"])
-        self.pending_csv.append({name: row.get(name) for name in settlement.CSV_FIELDS})
+        pending = {name: row.get(name) for name in settlement.CSV_FIELDS}
+        for extra in ("order_id", "tx_hash", "transaction_hash", "entry_ts", "intent_id"):
+            if row.get(extra) not in (None, ""):
+                pending[extra] = row.get(extra)
+        self.pending_csv.append(pending)
         self.save()
+        try:
+            trade_store.delete_position(self.path.parent, position)
+        except (OSError, sqlite3.Error):
+            logging.getLogger("trade_store").exception("could not drop a settled position from trades.db")
         return row
 
     def flush_csv(self, csv_path: str | Path) -> int:

@@ -84,6 +84,37 @@ function renderCumulative(data, trades) {
     chart.setOption(empty("No official settlements in this range"), true);
     return;
   }
+  if (data.comparison) {
+    const paper = (data.comparison.paper && data.comparison.paper.curve) || [];
+    const live = (data.comparison.live && data.comparison.live.curve) || [];
+    chart.setOption({
+      backgroundColor: "transparent",
+      tooltip: { ...tip(), trigger: "axis" },
+      legend: { data: ["Paper", "Live"], textStyle: { color: text }, top: 0 },
+      grid: baseGrid(24),
+      xAxis: { type: "time", ...axis() },
+      yAxis: { type: "value", name: "PnL", nameTextStyle: { color: text }, ...axis() },
+      series: [
+        {
+          name: "Paper",
+          type: "line",
+          showSymbol: paper.length < 40,
+          data: paper.map((point) => [point.t, point.cumulative]),
+          lineStyle: { color: blue, width: 2 },
+          itemStyle: { color: blue },
+        },
+        {
+          name: "Live",
+          type: "line",
+          showSymbol: live.length < 40,
+          data: live.map((point) => [point.t, point.cumulative]),
+          lineStyle: { color: "#f0c36a", width: 2 },
+          itemStyle: { color: "#f0c36a" },
+        },
+      ],
+    }, true);
+    return;
+  }
   const curve = data.curve || [];
   chart.setOption({
     backgroundColor: "transparent",

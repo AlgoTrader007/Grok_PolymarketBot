@@ -24,6 +24,7 @@ import model
 import persist
 import settlement
 import skip_report
+import trade_store
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = tomllib.load(open(os.path.join(HERE, "config.toml"), "rb"))
@@ -68,10 +69,14 @@ def current_stake() -> float:
     clamped = bool(cap > 0 and stake > cap)
     if clamped:
         stake = cap
-    signature = (decision.get("state"), float(decision["stake_usd"]), stake, clamped)
+    signature = (
+        decision.get("state"), float(decision["stake_usd"]), stake, clamped,
+        int(decision.get("unknown_excluded") or 0),
+    )
     last = (
         _ladder_last.get("state"), _ladder_last.get("stake"),
         _ladder_last.get("applied"), _ladder_last.get("clamp"),
+        _ladder_last.get("unknown"),
     )
     decision["applied_stake_usd"] = stake
     decision["clamped_to_open_cost"] = clamped
@@ -79,7 +84,7 @@ def current_stake() -> float:
     if signature != last:
         _ladder_last.update(
             state=decision.get("state"), stake=float(decision["stake_usd"]),
-            applied=stake, clamp=clamped,
+            applied=stake, clamp=clamped, unknown=int(decision.get("unknown_excluded") or 0),
         )
         jlog("events.jsonl", {"type": "ladder", **decision})
     return stake
@@ -815,7 +820,7 @@ def trader_eval(force=False):
                "fair_prob": round(side_fair, 4), "edge": round(plan["net_edge"], 4), "price_to_beat": fair["K"],
                "entry_ts": now, "entry_time_la": la(now), "secs_left_at_entry": round(secs_left, 1),
                "sigma_ann": round(model.sec_to_ann(S.sigma), 3), "partial": False, "stake_usd": stake}
-        S.book.record_paper(pos)
+        pos = S.book.record_paper(pos)
         _sync()
         left = shares
         for price, size in list(book.get("asks", {}).items()):
@@ -967,6 +972,18 @@ async def execution_loop():
 def configure_runtime():
     persist.load_env_file(os.path.join(HERE, ".env"))
     S.secrets = _all_secrets()
+    mode_summary = trade_store.migrate_log_dir(LOG)
+    if mode_summary.get("csv_changed") or mode_summary.get("rebuilt") or mode_summary.get("unknown"):
+        jlog("events.jsonl", {
+            "type": "trade_mode",
+            "event": "migration",
+            "csv_changed": mode_summary.get("csv_changed"),
+            "rebuilt": mode_summary.get("rebuilt"),
+            "paper": mode_summary.get("paper"),
+            "live": mode_summary.get("live"),
+            "unknown": mode_summary.get("unknown"),
+            "note": "rows with mode unknown are excluded from the ladder bankroll",
+        })
     S.feed_source = feed.feed_source(CFG)
     report = feed.credential_report(os.environ)
     S.feed_creds = report["present"]
@@ -977,6 +994,8 @@ def configure_runtime():
     S.limits = live_exec.live_config(CFG, os.environ)
     S.book = live_exec.ExecutionBook(os.path.join(LOG, "execution_state.json"), os.path.join(LOG, "KILL"))
     if S.book.load():
+        if trade_store.stamp_positions(LOG, S.book.positions):
+            S.book.save()
         S.book.flush_csv(os.path.join(LOG, "trades.csv"))
     else:
         restored = settlement.restore_from_logs(LOG)
@@ -984,6 +1003,7 @@ def configure_runtime():
         S.book.realized = restored["realized"]
         S.book.n_trades = restored["n_trades"]
         S.book.n_wins = restored["n_wins"]
+        trade_store.stamp_positions(LOG, S.book.positions)
         S.book.save()
     S.book.kill_latched(bool(S.limits.get("kill_env")))
     _sync()

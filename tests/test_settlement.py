@@ -67,6 +67,9 @@ def test_official_retry_writes_pnl_once_and_keeps_conflict_open(tmp_path):
     written = book.flush_csv(tmp_path / "trades.csv")
     assert written == 1
     assert book.flush_csv(tmp_path / "trades.csv") == 0
+    text = (tmp_path / "trades.csv").read_text(encoding="utf-8")
+    assert "mode" in text.splitlines()[0].split(",")
+    assert text.splitlines()[1].split(",")[-1] == "paper"
     reloaded = ExecutionBook(tmp_path / "execution_state.json")
     assert reloaded.load()
     assert reloaded.realized == 4.825

@@ -149,6 +149,9 @@ a { color: var(--blue); }
 .badge.bad { color: var(--red); border-color: rgba(255, 107, 122, 0.45); background: var(--red-dim); }
 .badge.warn { color: var(--amber); border-color: rgba(240, 195, 106, 0.45); }
 .badge.live-on { color: var(--blue); border-color: rgba(142, 182, 255, 0.45); }
+.badge.mode-live { color: var(--amber); border-color: rgba(240, 195, 106, 0.55); }
+.compare-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
+@media (max-width: 720px) { .compare-grid { grid-template-columns: 1fr; } }
 
 .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .metric { background: var(--card-2); border-radius: 10px; padding: 8px 10px; }

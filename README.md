@@ -52,7 +52,7 @@ Open cost of unsettled fills, plus the stake reserved by an in-flight intent, ca
 
 ## Compounded profits ladder
 
-`[ladder]` in `config.toml` is off by default (`enabled = false`). While it is off, every entry uses the fixed `[trader] size_usd` stake ($15), and `python bot.py --check` prints `ladder: off`. Turning the ladder on does not turn live trading on and does not send an order.
+`ladder.py` defaults to off (`enabled = false`). While it is off, every entry uses the fixed `[trader] size_usd` stake ($15), and `python bot.py --check` prints `ladder: off`. This checkout's `config.toml` has `[ladder] enabled = true` and `[live] enabled = false`, so `--check` prints `ladder: on` and `mode: paper`. Turning the ladder on does not turn live trading on and does not send an order.
 
 Enable it in paper first. Set `enabled = true` under `[ladder]`, leave `[live] enabled = false`, then check and run:
 
@@ -69,17 +69,85 @@ When the ladder is on, `ladder.py` replaces `size_usd` with a stake taken from t
 * official means `settlement.row_is_official`: result `WIN` or `LOSS`, and `settle_source` one of `gamma_official`, `gamma_outcome_prices`, or `gamma_final_price`. `UNKNOWN` rows and feed-only observations are not counted and are not a loss
 * the stake is the highest rung whose bankroll threshold (rung / `risk_pct`) has been reached. `risk_pct` is 0.03. The rungs are 15, 20, 25, 30, 40, 50, 60, 75, 100, 125, 150, 200, and 250. The stake steps up as profits compound and steps back down when the bankroll falls below a rung
 * the stake never exceeds `max_stake_usd` (250) and never exceeds the bankroll
-* the open-cost cap stays the configured `max_open_cost_usd` (150 in `config.toml`). The ladder does not raise it. If the rung is larger than that cap, the stake is clamped down to the cap and the clamp is written to `logs/events.jsonl`. If open cost plus that stake still does not fit, the window is skipped and logged. The stake is not cut down to the leftover room
+* the open-cost cap stays the configured `max_open_cost_usd` (250 in this `config.toml`). The ladder does not raise it. If the rung is larger than that cap, the stake is clamped down to the cap and the clamp is written to `logs/events.jsonl`. If open cost plus that stake still does not fit, the window is skipped and logged. The stake is not cut down to the leftover room
 * the gates still require the displayed book to fill the whole stake. A rung the book cannot fill skips the window (`insufficient_depth`) and is logged. The stake is not cut down to the size sitting on the book
 * the first `warmup_trades` (30) official settlements use the minimum rung only
 * on the last `window_trades` (50) settlements, a win rate below `target_win_rate` (0.70) halves the risk. A win rate below `probation_win_rate` (0.66), or a mean return that is not positive, drops the stake to the minimum rung until that window recovers. Risk never exceeds `kelly_fraction` (0.25) of the Kelly fraction measured on the window
 * drawdown from the bankroll peak of `dd_half` (0.20) halves the risk. Drawdown of `dd_probation` (0.30) drops to the minimum rung
 
-`trades.csv` does not record whether a row was paper or live. `settlement.CSV_FIELDS` has no `mode` column, so the ladder cannot tell those rows apart and counts every official row in the file toward one bankroll. Keep a paper log and a live log in separate folders if those bankrolls must not mix. If a row does carry `mode` of `paper` or `live`, only rows for the mode the process is in are counted (`live_blocked` counts as live).
+The bankroll uses only official rows whose `mode` is the mode the process is in. Paper uses paper PnL. Live, including `live_blocked`, uses live PnL. A row with mode `unknown`, or a blank mode, is excluded from both bankrolls. The decision records `unknown_excluded` and a reason that names the count. `bot.py` appends that decision to `logs/events.jsonl` when it changes, and the same sentence is in the ladder log.
 
 The start time is `start_time` when that value is set. When it is empty, the first start is saved in `logs/ladder_start.json`. Delete that file to count again from `start_bankroll`. A change of ladder state or stake is appended to `logs/events.jsonl` with `type` `ladder`, and the latest decision is the `ladder` object in `logs/state.json`.
 
 The ask band is unchanged: it is still `[trader] min_price`, `max_price`, and `edge_threshold`. The ladder only changes the stake size.
+
+## Paper and live on each trade
+
+Every settled trade and every open position records `mode` as exactly `paper` or `live`. The value is the path that created the row: `record_paper` writes `paper` and does not send an order, and `record_position_from_intent` writes `live` after a real fill. A new insert has no default that can turn a live fill into a paper row. `unknown` is only for a legacy row the backfill cannot prove.
+
+`logs/trades.csv` gains `mode` as its last column (`settlement.CSV_FIELDS`). `logs/trades.db` is the SQLite copy. Both are updated together. The dashboard, `view.py`, `pnl_chart.py`, and `risk_report.py` read the column. They do not write it. The correction script below is the only other writer.
+
+### Schema
+
+```text
+trades(
+  id INTEGER PRIMARY KEY,
+  entry_time_la TEXT, settle_time_la TEXT, slug TEXT, side TEXT,
+  ask_vwap TEXT, best_ask TEXT, fee_usd TEXT, fee_per_share TEXT,
+  fair_prob TEXT, edge TEXT, shares TEXT, cost_usd TEXT,
+  price_to_beat TEXT, final_price TEXT, result TEXT, pnl_usd TEXT,
+  settle_source TEXT, secs_left_at_entry TEXT, sigma_ann TEXT, partial TEXT,
+  entry_ts TEXT, order_id TEXT, tx_hash TEXT,
+  mode TEXT NOT NULL CHECK (mode IN ('paper', 'live', 'unknown')),
+  UNIQUE (slug, side, entry_time_la, entry_ts)
+)
+
+positions(
+  id INTEGER PRIMARY KEY,
+  slug TEXT, side TEXT, entry_time_la TEXT, entry_ts TEXT,
+  order_id TEXT, tx_hash TEXT, payload TEXT,
+  mode TEXT NOT NULL CHECK (mode IN ('paper', 'live', 'unknown')),
+  UNIQUE (slug, side, entry_time_la, entry_ts)
+)
+```
+
+`mode` has no default. An insert that omits it fails the `NOT NULL` check instead of being stored as paper.
+
+### Migration
+
+`bot.py` calls `trade_store.migrate_log_dir` on startup, before it settles or enters. The migration is idempotent. It creates `logs/trades.db` if needed, rebuilds a `trades` or `positions` table that has no `mode` column, and adds `mode` to an existing `logs/trades.csv`. A value that is already `paper`, `live`, or `unknown` is left alone. Only a blank or unrecognized cell is labeled.
+
+Run it without starting the bot, from the checkout:
+
+```text
+.\.venv\Scripts\python.exe -c "import trade_store; print(trade_store.migrate_log_dir('logs'))"
+```
+
+The same command on Linux is `python -c "import trade_store; print(trade_store.migrate_log_dir('logs'))"`. It does not read `.env` and it does not send an order.
+
+### Backfill rule
+
+A legacy row is labeled only from evidence that distinguishes the two paths. The CSV columns that existed before `mode` (prices, fees, result, `settle_source`) are the same for paper and live, so a CSV row by itself is not proof.
+
+Live, when nothing below also says paper: a non-empty `order_id`, `tx_hash`, `transaction_hash`, or `intent_id` on the row, on a matching `trades.jsonl` line, or on a matching filled intent or position in `execution_state.json`. `intent_id` is set only when a live fill is locked in. Paper rows never receive those fields. A `live_entry`, `live_settle`, or `live_submit` line counts as live only when it carries one of those ids.
+
+Paper, when there is no live marker: a matching `paper_entry` or `paper_settle` in `trades.jsonl` for the same `slug`, `side`, and `entry_time_la`, or a position stored with `mode` `paper` and no exchange id.
+
+Unknown: no evidence either way, a live log line with no exchange id (the order may never have been placed), or both a paper log and a live marker. A CSV row with no matching jsonl line and no exchange id is unknown. It is not guessed to be paper.
+
+An explicit `paper` or `live` that conflicts with the other side is unknown when the classifier is asked to decide. The startup migration does not rewrite a cell that is already `paper`, `live`, or `unknown`. Use the correction script to change one.
+
+### Correction CLI
+
+Dry-run is the default. `--apply` writes `logs/trades.db` and the matching `logs/trades.csv` rows. At least one of `--before`, `--after`, or `--ids` is required. `--before` is exclusive and `--after` is inclusive. A date with no time is midnight America/New_York. Printed entry times are Eastern Time. `--ids` accepts database ids and `slug|side|entry_time_la` keys.
+
+```text
+.\.venv\Scripts\python.exe tools\set_trade_mode.py --mode paper --before 2026-12-01
+.\.venv\Scripts\python.exe tools\set_trade_mode.py --mode paper --before 2026-12-01 --apply
+.\.venv\Scripts\python.exe tools\set_trade_mode.py --mode live --ids 4,5 --apply
+```
+
+A later bot start does not overwrite the label this script wrote.
 
 ## Settlement
 
@@ -136,6 +204,8 @@ python -u bot.py
 
 ```text
 python view.py
+python view.py --mode paper
+python view.py --mode live
 ```
 
 On this VPS the same three commands are `.\.venv\Scripts\python.exe bot.py --check`, `.\.venv\Scripts\python.exe -u bot.py`, and `.\.venv\Scripts\python.exe view.py`.
@@ -175,7 +245,10 @@ Report, using a calendar day in America/Los_Angeles:
 
 ```text
 .\.venv\Scripts\python.exe risk_report.py --day 2026-11-10
+.\.venv\Scripts\python.exe risk_report.py --day 2026-11-10 --mode paper
 ```
+
+The report prints each row's mode and the paper, live, and unknown totals. `--mode` limits the day and the green-week check to that mode. Rows with mode unknown are called out as excluded from the ladder bankroll. The day key is still the date prefix of `entry_time_la`.
 
 The report is also written to `reports\2026-11-10.md`. It does not place orders and does not enable live mode.
 
@@ -195,16 +268,23 @@ Run this in a third terminal while `bot.py` is running. It only reads `logs\trad
 ```text
 .\.venv\Scripts\python.exe pnl_chart.py
 .\.venv\Scripts\python.exe pnl_chart.py --day
-.\.venv\Scripts\python.exe pnl_chart.py --since 2026-11-01 --interval 5
+.\.venv\Scripts\python.exe pnl_chart.py --mode paper
+.\.venv\Scripts\python.exe pnl_chart.py --mode live --since 2026-11-01 --interval 5
 .\.venv\Scripts\python.exe pnl_chart.py --png pnl.png
 .\.venv\Scripts\python.exe pnl_chart.py --web
 ```
+
+`--mode` is `all` (the default), `paper`, `live`, or `unknown`. The chart title shows which one is drawn. A missing mode on an old row is unknown.
 
 `--day` with no date is today in the config timezone. `--png` writes one image and exits. `--web` serves the same image at `http://127.0.0.1:8765/` on that machine only; open it in a browser on the Remote Desktop session. If the desktop window cannot open, use `--web`. A state file older than 5 seconds is marked STALE. A locked or half-written file is retried, and the chart keeps the last read that succeeded. Official settlements are the only rows on the realized line. Open positions are marked only when the state file has a bid or an explicit mark for them.
 
 ## Dashboard
 
-The dashboard is the main analysis view. It shows the live picture from `view.py`, the official PnL from `pnl_chart.py`, skip reasons, breakdowns, and a trade table. It is read-only. It does not read `.env`, it does not import the trading loop, and it does not send orders. `pnl_chart.py` is unchanged.
+The dashboard is the main analysis view. It shows the live picture from `view.py`, the official PnL from `pnl_chart.py`, skip reasons, breakdowns, and a trade table. It is read-only. It does not read `.env`, it does not import the trading loop, and it does not send orders.
+
+The header Mode control is All, Paper, Live, Unknown, or Paper vs live. It opens on the bot's current mode from `logs/state.json` (`live_blocked` counts as live). If that file is missing, or the mode is neither paper nor live, it opens on All. Every KPI, chart, breakdown, heatmap, and the trade table uses that filter. Unknown rows are left out of Paper, Live, and the comparison, and the page says so. The trade table has a mode badge. Export CSV includes the `mode` column. Paper vs live draws both cumulative lines and a side-by-side net, trade count, and win rate.
+
+The API accepts `mode` on `/api/analytics`, `/api/trades`, `/api/trades.csv`, and `/api/skips`. Omit it, or pass `all`, to include every row. `compare` is the paper-versus-live view. `/api/meta` returns `default_mode` for the page.
 
 Times and date ranges are America/New_York (Eastern Time). Realized PnL counts only rows that pass `settlement.row_is_official`.
 
@@ -328,15 +408,17 @@ Leave the kill file in place if the next start must not enter. Remove it first w
 | `gates.py` | Edge, ask floor, ask cap, tick, depth, staleness, one-side, and geoblock decisions |
 | `live_exec.py` | Official SDK adapter, durable intents, reconcile, cancel |
 | `settlement.py` | Official outcome and restart restore |
-| `view.py` | Reads `logs/state.json`. Skip reasons show in the blocked line and the side status |
-| `risk_report.py` | Official rows only. Green week does not enable live mode |
+| `view.py` | Reads `logs/state.json`. Open positions show mode. `--mode` filters them |
+| `risk_report.py` | Official rows only, with mode. `--mode` filters the day. Green week does not enable live mode |
 | `skip_report.py` | Counts `price_floor`, `price_cap`, and other reasons in `logs/events/skips.jsonl` |
-| `dashboard.py` | Read-only browser dashboard on 127.0.0.1:8766. Does not send orders |
+| `dashboard.py` | Read-only browser dashboard on 127.0.0.1:8766. Mode filter. Does not send orders |
+| `trade_store.py` | SQLite `logs/trades.db` and the startup migration for `mode` |
+| `tools/set_trade_mode.py` | Dry-run correction of legacy modes. `--apply` writes. Does not send orders |
 
-Logs in `logs/`: `signals.jsonl`, `trades.jsonl`, `trades.csv`, `ticks.jsonl`, `events.jsonl`, `events/skips.jsonl` (entry skips, including `price_floor` and `price_cap`), `state.json`, and `execution_state.json` (intents and open positions). Timestamps are America/New_York (Eastern Time), the `timezone` in `config.toml`, shown with the numeric UTC offset.
+Logs in `logs/`: `signals.jsonl`, `trades.jsonl`, `trades.csv` (with `mode`), `trades.db` (the same rows, `mode` constrained to paper, live, or unknown), `ticks.jsonl`, `events.jsonl`, `events/skips.jsonl` (entry skips, including `price_floor` and `price_cap`), `state.json`, and `execution_state.json` (intents and open positions). Timestamps are America/New_York (Eastern Time), the `timezone` in `config.toml`, shown with the numeric UTC offset.
 
 ## Tests
 
-`python -m pytest -q` covers config and geoblock refusal, the 0.30 ask floor, the 0.65 ask cap, the unchanged 0.05 edge, stake, stale data, both-side blocking, partial and rejected and ambiguous submits, duplicate prevention across a restart, official settlement retry, skip-reason counts, the compounded profits ladder (off by default; official rows, stake cap, and open-cost cap), the dashboard data layer (Eastern Time ranges, the official filter, drawdown, redaction, and missing logs), and the Python-only command docs. The order API is mocked. GitHub Actions runs that suite on `windows-latest` and `ubuntu-latest` with Python 3.12.
+`python -m pytest -q` covers config and geoblock refusal, the 0.30 ask floor, the 0.65 ask cap, the unchanged 0.05 edge, stake, stale data, both-side blocking, partial and rejected and ambiguous submits, duplicate prevention across a restart, official settlement retry, skip-reason counts, the compounded profits ladder (official rows, per-mode bankroll, unknown rows excluded, stake cap, and open-cost cap), the trade-mode migration, insert, and backfill, the dashboard data layer (Eastern Time ranges, the official filter, the mode filter, drawdown, redaction, and missing logs), and the Python-only command docs. The order API is mocked. No test places a real order. GitHub Actions runs that suite on `windows-latest` and `ubuntu-latest` with Python 3.12.
 
 Not tested, on purpose: no funded account, no real order, no cancel against the production CLOB, no live geoblock pass from an allowed country, and no claim that the model would have made money. A FAK partial caused by the book moving is implemented and mocked; the production matching engine was not exercised.

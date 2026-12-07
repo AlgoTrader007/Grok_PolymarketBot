@@ -178,6 +178,7 @@ class Trade:
     secs_left: float | None
     official: bool
     fields: dict
+    mode: str = "unknown"
 
 
 @dataclass
@@ -197,6 +198,9 @@ def _trade_from_row(row: dict, official: bool) -> Trade | None:
         return None
     slug = str(row.get("slug") or "")
     side = str(row.get("side") or "")
+    fields = {key: "" if value is None else str(value) for key, value in row.items()}
+    mode = settlement.stored_mode(row)
+    fields["mode"] = mode
     return Trade(
         id=f"{slug}|{side}|{entry_text}",
         entry=parse_dt(entry_text),
@@ -213,7 +217,8 @@ def _trade_from_row(row: dict, official: bool) -> Trade | None:
         shares=_num(row.get("shares")),
         secs_left=_num(row.get("secs_left_at_entry")),
         official=official,
-        fields={key: "" if value is None else str(value) for key, value in row.items()},
+        fields=fields,
+        mode=mode,
     )
 
 
@@ -682,9 +687,10 @@ def hour_label(hour: int) -> str:
 def build_breakdowns(trades: list[Trade], rungs: list[float]) -> dict:
     groups = {
         "side": {}, "entry_price": {}, "edge": {}, "fair": {}, "time_to_expiry": {},
-        "hour": {}, "weekday": {}, "stake_rung": {},
+        "hour": {}, "weekday": {}, "stake_rung": {}, "mode": {},
     }
     for trade in trades:
+        _add(groups["mode"], trade.mode if trade.mode in ("paper", "live", "unknown") else "unknown", trade)
         _add(groups["side"], trade.side or "—", trade)
         _add(groups["entry_price"], price_bucket(trade.ask), trade)
         _add(groups["edge"], edge_bucket(trade.edge), trade)
@@ -714,6 +720,7 @@ def build_breakdowns(trades: list[Trade], rungs: list[float]) -> dict:
         "hour": _finish_rows([f"{hour:02d}" for hour in range(24)], groups["hour"], hour_labels),
         "weekday": _finish_rows(list(WEEKDAYS), groups["weekday"]),
         "stake_rung": _finish_rows(rung_order, groups["stake_rung"]),
+        "mode": _finish_rows(["paper", "live", "unknown"], groups["mode"]),
         "fees": {
             "total": fees,
             "average": (fees / len(trades)) if trades else None,
@@ -804,8 +811,23 @@ def build_curve(trades: list[Trade]) -> list[dict]:
             "slug": trade.slug,
             "side": trade.side,
             "result": trade.result,
+            "mode": trade.mode or "unknown",
         })
     return points
+
+
+def _mode_slice(trades: list[Trade], mode: str, group: str, start: datetime | None, end: datetime | None) -> dict:
+    """KPIs and series for one mode. Used by the paper-versus-live comparison."""
+    chosen = [trade for trade in trades if mode_keeps(trade, mode)]
+    kpis = build_kpis(chosen)
+    kpis.pop("curve", None)
+    kpis.pop("drawdowns", None)
+    return {
+        "kpis": kpis,
+        "periods": build_periods(chosen, group, start, end),
+        "daily": build_daily(chosen, start, end),
+        "curve": build_curve(chosen),
+    }
 
 
 def trade_public(trade: Trade) -> dict:
@@ -826,6 +848,7 @@ def trade_public(trade: Trade) -> dict:
         "slug": trade.slug,
         "side": trade.side,
         "result": trade.result,
+        "mode": trade.mode or "unknown",
     })
     return row
 
@@ -844,6 +867,7 @@ class Query:
     side: str = ""
     result: str = ""
     official_only: bool = True
+    mode: str = ""
 
 
 def normalize_query(query: Query, now: datetime) -> tuple[datetime | None, datetime | None]:
@@ -859,6 +883,8 @@ def normalize_query(query: Query, now: datetime) -> tuple[datetime | None, datet
         raise ValueError("page size must be from 1 to 500")
     if query.sort not in _SORTS:
         raise ValueError(f"unknown sort {query.sort}")
+    if (query.mode or "all") not in MODE_FILTERS:
+        raise ValueError("mode must be all, paper, live, unknown, or compare")
     return range_bounds(query.preset, query.start, query.end, now)
 
 
@@ -894,11 +920,44 @@ def _sort_value(trade: Trade, name: str):
 
 
 _SORTS = {
-    "settle_et", "settle_time_la", "entry_et", "entry_time_la", "slug", "side", "result",
+    "settle_et", "settle_time_la", "entry_et", "entry_time_la", "slug", "side", "result", "mode",
     "pnl", "pnl_usd", "fee", "fee_usd", "cost", "cost_usd", "ask", "ask_vwap", "best_ask",
     "edge", "fair", "fair_prob", "shares", "secs_left", "secs_left_at_entry", "sigma_ann",
     "fee_per_share", "price_to_beat", "final_price", "settle_source", "partial", "official", "id",
 }
+MODE_FILTERS = {"all", "paper", "live", "unknown", "compare"}
+
+
+def active_mode(mode: str | None) -> str:
+    text = (mode or "all").strip().lower()
+    return text or "all"
+
+
+def mode_keeps(trade: Trade, mode: str | None) -> bool:
+    """Whether a trade belongs in this filter. ``compare`` is paper and live."""
+    chosen = active_mode(mode)
+    label = trade.mode if trade.mode in ("paper", "live", "unknown") else "unknown"
+    if chosen == "all":
+        return True
+    if chosen == "compare":
+        return label in ("paper", "live")
+    return label == chosen
+
+
+def runtime_trade_mode(state: dict | None) -> str:
+    """Page default: the bot's current mode, or all when the state file has none.
+
+    ``live_blocked`` counts as live. The API still treats a missing ``mode``
+    query as all so a caller sees every row until it asks for a filter.
+    """
+    if not isinstance(state, dict):
+        return "all"
+    text = str(state.get("mode") or "").strip().lower()
+    if text == "paper":
+        return "paper"
+    if text.startswith("live"):
+        return "live"
+    return "all"
 
 
 def filter_explorer(trades: list[Trade], query: Query, start: datetime | None, end: datetime | None) -> list[Trade]:
@@ -912,6 +971,8 @@ def filter_explorer(trades: list[Trade], query: Query, start: datetime | None, e
         if query.side and trade.side != query.side:
             continue
         if query.result and trade.result != query.result:
+            continue
+        if not mode_keeps(trade, query.mode):
             continue
         if needle and needle not in trade.slug.lower():
             continue
@@ -951,7 +1012,7 @@ def price_bucket_of_ask(price: float | None) -> str:
     return price_bucket(price)
 
 
-def unrealized_from_state(state: dict | None) -> tuple[float | None, int, int, list[dict]]:
+def unrealized_from_state(state: dict | None, mode: str | None = "all") -> tuple[float | None, int, int, list[dict]]:
     """Same mark rule as the PnL chart: a bid on the current slug, or an explicit mark."""
     if not state:
         return None, 0, 0, []
@@ -976,16 +1037,20 @@ def unrealized_from_state(state: dict | None) -> tuple[float | None, int, int, l
         price = _num(mark)
         cost = _num(position.get("cost_usd")) or 0.0
         fee = _num(position.get("fee_usd")) or 0.0
+        row_mode = settlement.stored_mode(position)
+        chosen = active_mode(mode)
+        in_filter = chosen == "all" or (chosen == "compare" and row_mode in ("paper", "live")) or row_mode == chosen
         unrealized = None
-        if shares is None or price is None:
+        if in_filter and (shares is None or price is None):
             unmarked += 1
-        else:
+        elif in_filter:
             unrealized = shares * price - cost - fee
             total += unrealized
             marked += 1
         rows.append({
             "slug": position.get("slug") or "",
             "side": position.get("side") or "",
+            "mode": row_mode,
             "shares": shares,
             "ask_vwap": _num(position.get("ask_vwap")),
             "fee_usd": fee,
@@ -1512,6 +1577,7 @@ class Store:
             files = self._file_status(paths)
             secrets = self._known_secrets()
             config = public_config(self._raw_config)
+            state = self._state.data if isinstance(self._state.data, dict) else None
         moment = self._now(now)
         return self._emit({
             "ok": True,
@@ -1522,6 +1588,8 @@ class Store:
             "files": files,
             "presets": list(PRESETS),
             "groups": list(GROUPS),
+            "modes": ["all", "paper", "live", "unknown", "compare"],
+            "default_mode": runtime_trade_mode(state),
         }, secrets)
 
     def live(self, now: datetime | None = None) -> dict:
@@ -1559,10 +1627,11 @@ class Store:
             files = self._file_status(self._paths())
             rungs = self._rungs()
             state = self._state.data if isinstance(self._state.data, dict) else None
-            unrealized, marked, unmarked, _positions = unrealized_from_state(state)
             official = official_trades(parsed.trades)
             secrets = self._known_secrets()
-        chosen = select_trades(official, start, end)
+        in_range = select_trades(official, start, end)
+        chosen = [trade for trade in in_range if mode_keeps(trade, query.mode)]
+        unrealized, marked, unmarked, _positions = unrealized_from_state(state, query.mode)
         kpis = build_kpis(chosen)
         kpis.pop("curve", None)
         kpis.pop("drawdowns", None)
@@ -1570,12 +1639,23 @@ class Store:
         kpis["marked_positions"] = marked
         kpis["unmarked_positions"] = unmarked
         start_text, end_text = _bounds_dates(start, end)
+        mode_counts = {"paper": 0, "live": 0, "unknown": 0}
+        for trade in in_range:
+            label = trade.mode if trade.mode in mode_counts else "unknown"
+            mode_counts[label] += 1
+        comparison = None
+        if active_mode(query.mode) == "compare":
+            comparison = {
+                "paper": _mode_slice(in_range, "paper", query.group, start, end),
+                "live": _mode_slice(in_range, "live", query.group, start, end),
+            }
         return self._emit({
             "ok": True,
             "orders": "not sent",
             "timezone": "America/New_York",
             "preset": query.preset,
             "group": query.group,
+            "mode": active_mode(query.mode),
             "start": start_text,
             "end": end_text,
             "files": files,
@@ -1584,6 +1664,9 @@ class Store:
             "daily": build_daily(chosen, start, end),
             "curve": build_curve(chosen),
             "breakdowns": build_breakdowns(chosen, rungs),
+            "mode_counts": mode_counts,
+            "unknown_in_range": mode_counts["unknown"],
+            "comparison": comparison,
             "generated_at": _iso(moment),
         }, secrets)
 
@@ -1608,6 +1691,7 @@ class Store:
             "orders": "not sent",
             "timezone": "America/New_York",
             "preset": query.preset,
+            "mode": active_mode(query.mode),
             "start": start_text,
             "end": end_text,
             "total": total,

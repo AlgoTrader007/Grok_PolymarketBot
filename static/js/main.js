@@ -40,6 +40,7 @@ const COLUMNS = [
   ["entry_et", "Entry"],
   ["slug", "Market"],
   ["side", "Side"],
+  ["mode", "Mode"],
   ["result", "Result"],
   ["pnl", "PnL"],
   ["cost", "Stake"],
@@ -68,6 +69,7 @@ const BREAKS = [
   ["stake_rung", "Stake rung", false],
   ["hour", "Hour of entry (ET)", true],
   ["weekday", "Weekday of entry (ET)", true],
+  ["mode", "Mode", false],
 ];
 
 const ui = {
@@ -86,6 +88,8 @@ const ui = {
   result: "",
   officialOnly: true,
   focus: "",
+  mode: "all",
+  modeTouched: false,
 };
 
 const busy = { live: false, rest: false };
@@ -123,6 +127,7 @@ function qs(extra) {
     if (ui.end) params.set("end", ui.end);
   }
   params.set("group", ui.group);
+  params.set("mode", ui.mode || "all");
   if (extra) {
     if (ui.q) params.set("q", ui.q);
     params.set("sort", ui.sort);
@@ -208,6 +213,10 @@ function renderBanners(analytics, skips) {
   if (files.trades_csv && files.trades_csv.error && !files.trades_csv.using_last_good) {
     nodes.push(h("div", { class: "banner error", text: `trades.csv could not be read (${files.trades_csv.error}).` }));
   }
+  const unknown = Number(analytics && analytics.unknown_in_range) || 0;
+  if (unknown && ui.mode !== "unknown" && ui.mode !== "all") {
+    nodes.push(h("div", { class: "banner warn", text: `${unknown} settlement(s) with mode unknown are excluded from this view and from the ladder bankroll.` }));
+  }
   const skipFiles = (skips && skips.files) || {};
   if (skipFiles.events_jsonl && skipFiles.events_jsonl.exists === false && skipFiles.skips_jsonl && skipFiles.skips_jsonl.exists === false) {
     nodes.push(h("div", { class: "banner", text: "Skip logs are missing (logs/events.jsonl and logs/events/skips.jsonl). Skip counts stay at zero." }));
@@ -220,9 +229,10 @@ function badge(text, kind) {
 }
 
 function modeBadge(mode) {
-  const value = mode || "paper";
+  const value = mode || "unknown";
   if (value === "paper") return badge("paper", "live-on");
-  if (value === "live") return badge("live", "bad");
+  if (value === "live" || String(value).startsWith("live")) return badge(value, "mode-live");
+  if (value === "unknown") return badge("unknown", "warn");
   return badge(value, "warn");
 }
 
@@ -322,10 +332,11 @@ function positionTable(data) {
   return h("div", {}, [
     h("div", { class: "hint", text: note }),
     h("table", {}, [
-      h("thead", {}, [h("tr", {}, ["Market", "Side", "Shares", "VWAP", "Fee", "Fair", "Edge", "Mark", "Unrealized", "Entry"].map((label) => h("th", { text: label })))]),
+      h("thead", {}, [h("tr", {}, ["Market", "Side", "Mode", "Shares", "VWAP", "Fee", "Fair", "Edge", "Mark", "Unrealized", "Entry"].map((label) => h("th", { text: label })))]),
       h("tbody", {}, rows.map((row) => h("tr", {}, [
         h("td", {}, [marketLink(row.slug)]),
         h("td", { text: row.side }),
+        h("td", {}, [modeBadge(row.mode)]),
         h("td", { class: "num", text: num(row.shares, 2) }),
         h("td", { class: "num", text: num(row.ask_vwap, 3) }),
         h("td", { class: "num", text: plainMoney(row.fee_usd) }),
@@ -351,6 +362,7 @@ function ladderBlock(data) {
     ["Peak", plainMoney(ladder.peak)],
     ["Drawdown", pct(ladder.drawdown)],
     ["Settled", ladder.settled_since_start == null ? "—" : String(ladder.settled_since_start)],
+    ["Unknown excluded", ladder.unknown_excluded == null ? "0" : String(ladder.unknown_excluded)],
   ];
   const reasons = Array.isArray(ladder.reasons) ? ladder.reasons.filter(Boolean) : [];
   return h("div", {}, [
@@ -375,10 +387,13 @@ function renderAnalytics(data) {
     ui.end = data.end || "";
   }
   const range = document.getElementById("range-label");
+  const label = data.mode && data.mode !== "all" ? data.mode : "all modes";
   if (range) {
-    range.textContent = data.start ? `${data.start} → ${data.end} · ${data.group} · Eastern Time` : `All settlements · ${data.group} · Eastern Time`;
+    const span = data.start ? `${data.start} → ${data.end}` : "All settlements";
+    range.textContent = `${span} · ${data.group} · ${label} · Eastern Time`;
   }
   renderKpis(data.kpis || {});
+  renderComparison(data.comparison);
   renderBreakdowns(data.breakdowns || {});
   const ok = renderCharts(data, {
     onPeriod(start, end) { applyCustom(start, end); },
@@ -402,6 +417,29 @@ function kpiCard(label, value, sub, toneClass, onClick) {
     h("div", { class: "v", text: value }),
     h("div", { class: "s", text: sub || "" }),
   ]);
+}
+
+function renderComparison(comparison) {
+  const host = document.getElementById("compare");
+  if (!host) return;
+  if (!comparison) {
+    host.replaceChildren();
+    return;
+  }
+  const card = (name, block) => {
+    const kpis = (block && block.kpis) || {};
+    return h("div", { class: "card" }, [
+      h("h3", { class: "mini-title", text: name }),
+      h("div", { class: "fee-line" }, [h("span", { text: "Net" }), h("b", { text: money(kpis.net) })]),
+      h("div", { class: "fee-line" }, [h("span", { text: "Trades" }), h("b", { text: String(kpis.trades ?? 0) })]),
+      h("div", { class: "fee-line" }, [h("span", { text: "Win rate" }), h("b", { text: pct(kpis.win_rate) })]),
+      h("div", { class: "fee-line" }, [h("span", { text: "Fees" }), h("b", { text: plainMoney(kpis.fees) })]),
+    ]);
+  };
+  host.replaceChildren(h("div", { class: "compare-grid" }, [
+    card("Paper", comparison.paper),
+    card("Live", comparison.live),
+  ]));
 }
 
 function renderKpis(kpis) {
@@ -511,6 +549,7 @@ function filterSide(side) {
 
 function cell(row, key) {
   if (key === "slug") return marketLink(row.slug);
+  if (key === "mode") return modeBadge(row.mode || "unknown");
   if (key === "result") {
     const kind = row.result === "WIN" ? "win" : row.result === "LOSS" ? "loss" : "";
     return h("span", { class: `pill ${kind}`, text: row.result || "—" });
@@ -699,6 +738,12 @@ function wire() {
     ui.page = 1;
     refreshTrades();
   });
+  document.getElementById("mode").addEventListener("change", (event) => {
+    ui.mode = event.target.value || "all";
+    ui.modeTouched = true;
+    ui.page = 1;
+    refreshRest();
+  });
   window.addEventListener("resize", resizeCharts);
 }
 
@@ -710,6 +755,12 @@ async function boot() {
     if (mode) {
       const live = meta.config && meta.config.live_enabled;
       mode.textContent = live ? "live requested in config" : "paper by default";
+    }
+    const picked = meta.default_mode || "all";
+    if (!ui.modeTouched && ["all", "paper", "live", "unknown", "compare"].includes(picked)) {
+      ui.mode = picked;
+      const select = document.getElementById("mode");
+      if (select) select.value = picked;
     }
   } catch (err) {
     bannerError(err);

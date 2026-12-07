@@ -61,7 +61,7 @@ def _csv_row(entry, settle, result, pnl, source="gamma_official", slug="btc-updo
         "sigma_ann": "0.5",
         "partial": "False",
     }
-    return ",".join(values[name] for name in settlement.CSV_FIELDS) + "\n"
+    return ",".join(values.get(name, "") for name in settlement.CSV_FIELDS) + "\n"
 
 
 def _trade(iso, pnl, result, **kwargs):
