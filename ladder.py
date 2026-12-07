@@ -28,16 +28,21 @@ The ladder adapts on the last ``window_trades`` settlements:
 Until ``warmup_trades`` settlements exist since the start, the stake stays at
 the minimum (still subject to the bankroll and ``max_stake_usd`` caps).
 
-``trades.csv`` has no mode column, so paper and live rows share one bankroll.
-If a row does carry ``mode`` of ``paper`` or ``live``, only the active mode is
-counted. Nothing here sends orders. The open-cost cap is not raised: bot.py
-clamps a stake that does not fit under ``max_open_cost_usd`` and the gates
-still require the book to fill the whole stake.
+The bankroll uses official rows whose ``mode`` is the process mode: paper
+uses paper rows, and live (including ``live_blocked``) uses live rows. A row
+with no mode, or mode ``unknown``, is excluded from both bankrolls. That
+exclusion is counted on the decision as ``unknown_excluded`` and written into
+the ladder reason list, which ``bot.py`` appends to ``logs/events.jsonl``.
+
+Nothing here sends orders. The open-cost cap is not raised: bot.py clamps a
+stake that does not fit under ``max_open_cost_usd`` and the gates still
+require the book to fill the whole stake.
 """
 from __future__ import annotations
 
 import csv
 import json
+import logging
 import math
 import os
 import time
@@ -45,6 +50,8 @@ from datetime import datetime
 
 import persist
 import settlement
+
+log = logging.getLogger("ladder")
 
 DEFAULTS = {
     "enabled": False,
@@ -196,14 +203,14 @@ def _account_mode(mode: str | None) -> str | None:
 
 
 def _row_counts_for_mode(row: dict, mode: str | None) -> bool:
-    """Keep a row when trades.csv cannot tell paper from live.
+    """Count a row only for its own mode. ``unknown`` and a blank mode are out.
 
-    A ``mode`` of ``paper`` or ``live`` is honored. Any other value, including
-    a missing column, counts in every mode: the shipped CSV has no mode field.
+    When ``mode`` is omitted, paper and live rows both count and unknown rows
+    still do not. ``live_blocked`` counts as live.
     """
-    raw = str(row.get("mode") or "").strip().lower()
+    raw = settlement.normalize_mode(row.get("mode"))
     if raw not in ("paper", "live"):
-        return True
+        return False
     want = _account_mode(mode)
     if want is None:
         return True
@@ -242,14 +249,13 @@ class Ladder:
         })
         return now
 
-    def _rows(self, mode: str | None) -> list[dict]:
+    def _rows(self, mode: str | None) -> tuple[list[dict], int]:
         rows = []
+        unknown = 0
         try:
             with open(self.csv_path, newline="", encoding="utf-8") as handle:
                 for row in csv.DictReader(handle):
                     if not settlement.row_is_official(row):
-                        continue
-                    if not _row_counts_for_mode(row, mode):
                         continue
                     ts = _parse_ts(row.get("entry_time_la"))
                     if ts is None or ts < self.start_ts:
@@ -259,13 +265,18 @@ class Ladder:
                         float(row["cost_usd"])
                     except (TypeError, ValueError, KeyError):
                         continue
+                    if settlement.normalize_mode(row.get("mode")) not in ("paper", "live"):
+                        unknown += 1
+                        continue
+                    if not _row_counts_for_mode(row, mode):
+                        continue
                     kept = dict(row)
                     kept["_ts"] = ts
                     rows.append(kept)
         except FileNotFoundError:
-            return []
+            return [], 0
         rows.sort(key=lambda item: item["_ts"])
-        return rows
+        return rows, unknown
 
     def refresh(self, mode: str | None = None) -> dict:
         try:
@@ -276,7 +287,21 @@ class Ladder:
             self._mtime = mtime
             self._mode = mode
             self._loaded = True
-            self.current = decide(self._rows(mode), self.cfg)
+            rows, unknown = self._rows(mode)
+            decision = decide(rows, self.cfg)
+            want = _account_mode(mode) or ""
+            decision["mode"] = want
+            decision["unknown_excluded"] = unknown
+            if unknown:
+                decision["reasons"] = list(decision["reasons"]) + [
+                    f"excluded {unknown} settlement(s) with mode unknown from the {want or 'paper and live'} bankroll"
+                ]
+                log.info(
+                    "excluded %s settlement(s) with mode unknown from the %s ladder bankroll",
+                    unknown,
+                    want or "paper and live",
+                )
+            self.current = decision
         return self.current
 
     def stake(self, mode: str | None = None) -> float:

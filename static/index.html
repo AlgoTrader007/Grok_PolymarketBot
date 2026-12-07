@@ -24,6 +24,15 @@
     <div class="controls">
       <div class="presets" id="presets" role="group" aria-label="Date range"></div>
       <label class="dates">From <input id="start" type="date" aria-label="Start date"> to <input id="end" type="date" aria-label="End date"></label>
+      <label class="filter">Mode
+        <select id="mode" aria-label="Trade mode">
+          <option value="all">All</option>
+          <option value="paper">Paper</option>
+          <option value="live">Live</option>
+          <option value="unknown">Unknown</option>
+          <option value="compare">Paper vs live</option>
+        </select>
+      </label>
       <label class="group">Group
         <select id="group" aria-label="Group results">
           <option value="hour">Hour</option>
@@ -52,6 +61,7 @@
         <div class="hint" id="range-label">Official settlements only · Eastern Time</div>
       </div>
       <div class="kpi-grid" id="kpis"></div>
+      <div id="compare"></div>
     </section>
 
     <section class="section">

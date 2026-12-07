@@ -91,6 +91,7 @@ def query_from_path(path: str) -> Query:
         side=_one(params, "side"),
         result=_one(params, "result"),
         official_only=official != "0",
+        mode=_one(params, "mode"),
     )
 
 

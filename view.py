@@ -13,6 +13,8 @@ import sys
 import time
 from pathlib import Path
 
+import settlement
+
 STATE_PATH = Path(__file__).resolve().parent / "logs" / "state.json"
 STALE_AFTER_S = 5.0
 
@@ -140,11 +142,19 @@ def diagnose(path: Path = STATE_PATH, samples: int = 3, interval: float = 1.0, s
     return "\n".join(lines)
 
 
+def include_position(position: dict, mode: str = "all") -> bool:
+    """Whether an open position is shown for ``--mode``. ``all`` keeps every row."""
+    chosen = (mode or "all").strip().lower()
+    if chosen in {"", "all"}:
+        return True
+    return settlement.stored_mode(position) == chosen
+
+
 def f(value, digits=4):
     return "-" if value is None else (f"{value:.{digits}f}" if isinstance(value, float) else str(value))
 
 
-def render(path: Path = STATE_PATH):
+def render(path: Path = STATE_PATH, mode: str = "all"):
     from rich.console import Group
     from rich.panel import Panel
     from rich.table import Table
@@ -172,6 +182,14 @@ def render(path: Path = STATE_PATH):
         f"updated {clock_text(str(state.get('updated_la') or ''))}  pid {state.get('pid')}\n"
         f"state file age {age_text} {fresh}  {path}"
     )
+    ladder_state = state.get("ladder") if isinstance(state.get("ladder"), dict) else {}
+    unknown_excluded = int(ladder_state.get("unknown_excluded") or 0)
+    if unknown_excluded:
+        head += (
+            f"\nladder excluded {unknown_excluded} settlement(s) with mode unknown from the bankroll"
+        )
+    if (mode or "all") not in {"", "all"}:
+        head += f"\nopen positions filtered to mode {mode}"
     sides = Table(title="Sides", expand=True)
     for column in ("side", "fair", "bid", "ask", "ask size", "fee/sh", "edge", "book age", "status"):
         sides.add_column(column)
@@ -191,11 +209,14 @@ def render(path: Path = STATE_PATH):
     if stale:
         title += " — state file stale"
     positions = Table(title="Open positions (official settlement still pending)", expand=True)
-    for column in ("slug", "side", "shares", "vwap", "fee", "fair", "edge", "entry"):
+    for column in ("slug", "side", "mode", "shares", "vwap", "fee", "fair", "edge", "entry"):
         positions.add_column(column)
     for position in state.get("open_positions") or []:
+        if not include_position(position, mode):
+            continue
         positions.add_row(
             str(position.get("slug") or "")[-10:], str(position.get("side") or ""),
+            settlement.stored_mode(position),
             f(position.get("shares"), 2), f(position.get("ask_vwap"), 3), f(position.get("fee_usd"), 3),
             f(position.get("fair_prob"), 3), f(position.get("edge"), 3),
             clock_text(str(position.get("entry_time_la") or "")),
@@ -203,13 +224,13 @@ def render(path: Path = STATE_PATH):
     return Group(Panel(head, title=title), sides, positions)
 
 
-def run_live(path: Path = STATE_PATH, sleep=time.sleep) -> None:
+def run_live(path: Path = STATE_PATH, sleep=time.sleep, mode: str = "all") -> None:
     from rich.live import Live
 
     live = None
     try:
         while True:
-            frame = render(path)
+            frame = render(path, mode=mode)
             try:
                 if live is None:
                     live = Live(
@@ -243,11 +264,15 @@ def main(argv=None) -> int:
     parser.add_argument("--diag", action="store_true", help="Print a few read-only samples of the state file and exit.")
     parser.add_argument("--samples", type=int, default=3)
     parser.add_argument("--interval", type=float, default=1.0)
+    parser.add_argument(
+        "--mode", choices=("all", "paper", "live", "unknown"), default="all",
+        help="Show only open positions with this mode. Default all. Times stay on the config clock.",
+    )
     args = parser.parse_args(argv)
     if args.diag:
         print(diagnose(STATE_PATH, samples=args.samples, interval=args.interval))
         return 0
-    run_live(STATE_PATH)
+    run_live(STATE_PATH, mode=args.mode)
     return 0
 
 

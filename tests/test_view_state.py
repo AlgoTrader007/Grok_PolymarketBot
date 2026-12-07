@@ -96,7 +96,7 @@ def test_view_repaints_from_the_calling_loop(monkeypatch):
             if len(FakeLive.updates) >= 3:
                 raise KeyboardInterrupt
 
-    monkeypatch.setattr(view, "render", lambda path: "frame")
+    monkeypatch.setattr(view, "render", lambda path, mode="all": "frame")
     import importlib
     live_mod = importlib.import_module("rich.live")
     monkeypatch.setattr(live_mod, "Live", FakeLive)

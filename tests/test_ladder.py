@@ -46,7 +46,7 @@ def _write_csv(path, rows):
             writer.writerow(row)
 
 
-def _official(when, result, pnl, cost=15, source="gamma_official", mode=""):
+def _official(when, result, pnl, cost=15, source="gamma_official", mode="paper"):
     return {
         "entry_time_la": when,
         "result": result,
@@ -141,14 +141,18 @@ def test_mode_column_is_honored_when_present(tmp_path):
     lad = ladder.Ladder(cfg, str(tmp_path))
     paper = lad.refresh("paper")
     live = lad.refresh("live_blocked")
-    assert paper["settled_since_start"] == 2
-    assert paper["bankroll"] == 2015
-    assert live["settled_since_start"] == 2
-    assert live["bankroll"] == 2045
+    assert paper["settled_since_start"] == 1
+    assert paper["bankroll"] == 2010
+    assert paper["unknown_excluded"] == 1
+    assert any("unknown" in reason for reason in paper["reasons"])
+    assert live["settled_since_start"] == 1
+    assert live["bankroll"] == 2040
+    assert live["unknown_excluded"] == 1
 
 
-def test_shipped_csv_has_no_mode_so_rows_are_shared():
-    assert "mode" not in settlement.CSV_FIELDS
+def test_csv_records_mode_and_unknown_is_not_shared():
+    assert settlement.CSV_FIELDS[-1] == "mode"
+    assert "mode" in settlement.CSV_FIELDS
 
 
 def test_start_time_is_saved_once(tmp_path):
@@ -242,13 +246,14 @@ def test_shipped_config_is_off_with_the_stated_caps():
     assert cfg["dd_half"] == 0.20
     assert cfg["dd_probation"] == 0.30
     loaded = tomllib.loads((ROOT / "config.toml").read_text(encoding="utf-8"))
-    assert loaded["ladder"]["enabled"] is False
+    assert cfg["enabled"] is False
+    assert loaded["ladder"]["enabled"] is True
     assert loaded["ladder"]["start_bankroll"] == 2000
     assert loaded["ladder"]["risk_pct"] == 0.03
     assert loaded["ladder"]["max_stake_usd"] == 250
     assert loaded["ladder"]["rungs"] == cfg["rungs"]
     assert loaded["live"]["enabled"] is False
-    assert loaded["live"]["max_open_cost_usd"] == 150
+    assert loaded["live"]["max_open_cost_usd"] == 250
     assert loaded["trader"]["size_usd"] == 15.0
     assert loaded["trader"]["min_price"] == 0.60
     assert loaded["trader"]["edge_threshold"] == 0.065
@@ -261,7 +266,7 @@ def test_disabled_ladder_stake_is_size_usd_and_paths_stay(monkeypatch):
     import feed
     import gates
     import persist
-    assert bot.LADDER is None
+    monkeypatch.setattr(bot, "LADDER", None)
     assert bot.current_stake() == float(bot.TC["size_usd"])
     monkeypatch.setattr(bot.S, "limits", {"max_open_cost_usd": 150})
     assert bot.open_cost_cap() == 150
@@ -277,7 +282,12 @@ def test_disabled_ladder_stake_is_size_usd_and_paths_stay(monkeypatch):
     assert market["version"] == "v2"
     assert ok and reason == "ok"
     code, text = bot.format_check(bot.CFG, {}, kill_exists=False, env_file_exists=False)
-    assert "ladder: off, fixed stake $15" in text
+    assert "ladder: on," in text
+    off = dict(bot.CFG)
+    off["ladder"] = dict(bot.CFG["ladder"])
+    off["ladder"]["enabled"] = False
+    _off_code, off_text = bot.format_check(off, {}, kill_exists=False, env_file_exists=False)
+    assert "ladder: off, fixed stake $15" in off_text
     assert "min_price: 0.60" in text
     assert "max_price: 0.65" in text
     assert "edge_threshold: 0.065" in text

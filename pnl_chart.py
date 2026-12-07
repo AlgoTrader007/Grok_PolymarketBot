@@ -45,6 +45,7 @@ class Trade:
     result: str
     slug: str
     side: str
+    mode: str = "unknown"
 
 
 @dataclass
@@ -71,6 +72,7 @@ class Summary:
     stale_reason: str
     using_last_good: bool
     updated_text: str
+    mode_filter: str = "all"
 
 
 def load_paths(root: Path = ROOT) -> tuple[Path, Path, ZoneInfo, str]:
@@ -153,18 +155,23 @@ def parse_trades(text: str, tz: ZoneInfo) -> list[Trade]:
             result=str(row.get("result") or ""),
             slug=str(row.get("slug") or ""),
             side=str(row.get("side") or ""),
+            mode=settlement.stored_mode(row),
         ))
     trades.sort(key=lambda item: item.settle)
     return trades
 
 
-def filter_trades(trades: list[Trade], tz: ZoneInfo, day: date | None = None, since: date | None = None) -> list[Trade]:
+def filter_trades(trades: list[Trade], tz: ZoneInfo, day: date | None = None, since: date | None = None,
+                  mode: str | None = None) -> list[Trade]:
+    chosen = (mode or "all").strip().lower()
     kept = []
     for trade in trades:
         local_day = trade.settle.astimezone(tz).date()
         if day is not None and local_day != day:
             continue
         if since is not None and local_day < since:
+            continue
+        if chosen not in {"", "all"} and (trade.mode or "unknown") != chosen:
             continue
         kept.append(trade)
     return kept
@@ -212,7 +219,7 @@ def daily_pnl(trades: list[Trade], tz: ZoneInfo) -> list[tuple[date, float]]:
     return [(day, buckets[day]) for day in order]
 
 
-def unrealized_from_state(state: dict | None) -> tuple[float | None, int, int]:
+def unrealized_from_state(state: dict | None, mode: str | None = None) -> tuple[float | None, int, int]:
     """Mark open positions only when this state file has a bid or an explicit mark.
 
     Unmarked positions are counted and left out of the total. They are not treated as zero.
@@ -225,7 +232,10 @@ def unrealized_from_state(state: dict | None) -> tuple[float | None, int, int]:
     total = 0.0
     marked = 0
     unmarked = 0
+    chosen = (mode or "all").strip().lower()
     for position in state.get("open_positions") or []:
+        if chosen not in {"", "all"} and settlement.stored_mode(position) != chosen:
+            continue
         mark = None
         if position.get("slug") == slug:
             side = sides.get(position.get("side")) or {}
@@ -251,7 +261,7 @@ def unrealized_from_state(state: dict | None) -> tuple[float | None, int, int]:
 
 def summarize(trades: list[Trade], tz_name: str, tz: ZoneInfo, unrealized: float | None = None,
               marked: int = 0, unmarked: int = 0, stale: bool = False, stale_reason: str = "",
-              using_last_good: bool = False, updated_text: str = "") -> Summary:
+              using_last_good: bool = False, updated_text: str = "", mode_filter: str = "all") -> Summary:
     curve = cumulative([trade.pnl for trade in trades])
     dds = drawdowns(curve)
     wins = sum(trade.result == "WIN" for trade in trades)
@@ -279,6 +289,7 @@ def summarize(trades: list[Trade], tz_name: str, tz: ZoneInfo, unrealized: float
         unmarked_positions=unmarked,
         daily=daily_pnl(trades, tz),
         timezone_name=tz_name,
+        mode_filter=mode_filter or "all",
         stale=stale,
         stale_reason=stale_reason,
         using_last_good=using_last_good,
@@ -299,6 +310,7 @@ def header_lines(summary: Summary) -> list[str]:
         f"net ${summary.net:.2f}   trades {len(summary.trades)}   win rate {win_rate}   "
         f"fees ${summary.fees:.2f}   ROI {roi}   max drawdown ${summary.max_drawdown:.2f}   streak {streak}",
         f"times in {summary.timezone_name}   updated {summary.updated_text or '-'}",
+        f"mode {summary.mode_filter or 'all'}",
     ]
     if summary.unrealized is not None:
         lines.append(
@@ -365,9 +377,9 @@ class Book:
 
 
 def build_summary(book: Book, tz: ZoneInfo, tz_name: str, day: date | None = None, since: date | None = None,
-                  now: float | None = None) -> Summary:
-    trades = filter_trades(book.trades, tz, day=day, since=since)
-    unrealized, marked, unmarked = unrealized_from_state(book.state)
+                  now: float | None = None, mode: str | None = None) -> Summary:
+    trades = filter_trades(book.trades, tz, day=day, since=since, mode=mode)
+    unrealized, marked, unmarked = unrealized_from_state(book.state, mode)
     now = time.time() if now is None else now
     stale = False
     reason = ""
@@ -386,6 +398,7 @@ def build_summary(book: Book, tz: ZoneInfo, tz_name: str, day: date | None = Non
     return summarize(
         trades, tz_name, tz, unrealized=unrealized, marked=marked, unmarked=unmarked,
         stale=stale, stale_reason=reason, using_last_good=book.using_last_good, updated_text=updated,
+        mode_filter=(mode or "all"),
     )
 
 
@@ -607,6 +620,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--png", default=None, help="Write one PNG and exit.")
     parser.add_argument("--web", action="store_true", help="Serve the chart on localhost.")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--mode", choices=("all", "paper", "live", "unknown"), default="all",
+        help="Official settlements of this mode only. Unknown rows are included only with all or unknown.",
+    )
     args = parser.parse_args(argv)
     if args.png and args.web:
         parser.error("use only one of --png and --web")
@@ -622,7 +639,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def load_summary() -> Summary:
         book.refresh(csv_path, state_path, tz)
-        return build_summary(book, tz, tz_name, day=day, since=since)
+        return build_summary(book, tz, tz_name, day=day, since=since, mode=args.mode)
 
     if args.png:
         save_png(load_summary(), tz, Path(args.png))

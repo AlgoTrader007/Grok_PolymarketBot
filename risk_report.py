@@ -12,6 +12,8 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import settlement
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.join(HERE, "logs")
 TZ = ZoneInfo("America/Los_Angeles")
@@ -24,9 +26,14 @@ def day_of(ts_la):
 OFFICIAL = {"gamma_official", "gamma_outcome_prices", "gamma_final_price"}
 
 
-def load_trades():
-    """Official settlements only. UNKNOWN and feed-only rows are not results."""
-    p = os.path.join(LOG, "trades.csv")
+def load_trades(mode: str = "all", path: str | None = None):
+    """Official settlements only. UNKNOWN and feed-only rows are not results.
+
+    ``mode`` keeps paper, live, or unknown rows. ``all`` keeps every official row
+    and still records each row's mode. A blank mode is unknown, not paper.
+    """
+    p = path or os.path.join(LOG, "trades.csv")
+    chosen = (mode or "all").strip().lower()
     if not os.path.exists(p): return [], 0
     by_key = {}
     unresolved = 0
@@ -34,11 +41,14 @@ def load_trades():
         for k in ("ask_vwap", "fee_usd", "fee_per_share", "fair_prob", "edge", "shares", "cost_usd", "pnl_usd"):
             try: r[k] = float(r[k])
             except Exception: r[k] = None
+        r["mode"] = settlement.stored_mode(r)
         key = (r.get("slug"), r.get("side"), r.get("entry_time_la"))
         official = r.get("result") in ("WIN", "LOSS") and r.get("settle_source") in OFFICIAL
         if not official:
             unresolved += 1
             by_key.setdefault(key, None)
+            continue
+        if chosen not in ("", "all") and r["mode"] != chosen:
             continue
         by_key[key] = r
     rows = [row for row in by_key.values() if row]
@@ -61,20 +71,26 @@ def max_dd(pnls):
     return dd
 
 
-def main():
-    ap = argparse.ArgumentParser()
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Read-only risk report. Does not trade.")
     ap.add_argument("--day", default=(datetime.now(TZ).date() - timedelta(days=1)).isoformat())
-    a = ap.parse_args()
+    ap.add_argument(
+        "--mode", choices=("all", "paper", "live", "unknown"), default="all",
+        help="Official settlements of this mode only. Unknown rows stay out of the ladder bankroll.",
+    )
+    a = ap.parse_args(argv)
     D = a.day
     L = []
     pr = lambda s="": L.append(s)
-    trades, unresolved = load_trades()
+    trades, unresolved = load_trades(a.mode)
     by_day = defaultdict(float)
     for t in trades:
         if t["pnl_usd"] is not None: by_day[day_of(t["entry_time_la"])] += t["pnl_usd"]
     td = sorted([t for t in trades if day_of(t["entry_time_la"]) == D], key=lambda t: t["entry_time_la"])
     pr(f"# polybtc risk report for {D} (America/Los_Angeles)")
     pr()
+    pr(f"Mode filter: {a.mode}. Each official row is paper, live, or unknown.")
+    pr("Rows with mode unknown are excluded from the ladder bankroll.")
     pr("Historical paper rows are incomplete. Rows without an official Gamma settlement")
     pr("(UNKNOWN, or a feed-only TWAP result) are excluded and are not losses.")
     pr(f"Excluded unresolved rows in the whole file: {unresolved}.")
@@ -97,7 +113,12 @@ def main():
         bys = defaultdict(list)
         for t in td: bys[t["side"]].append(t)
         for s, ts in bys.items():
-            pr(f"  {s}: {len(ts)} trades, {sum(x['result']=='WIN' for x in ts)} wins, ${sum(x['pnl_usd'] for x in ts):.2f}")
+            modes = ", ".join(f"{name} {sum(x.get('mode') == name for x in ts)}" for name in ("paper", "live", "unknown"))
+            pr(f"  {s}: {len(ts)} trades, {sum(x['result']=='WIN' for x in ts)} wins, ${sum(x['pnl_usd'] for x in ts):.2f}  ({modes})")
+        pr("Mode totals this day: " + ", ".join(
+            f"{name} {sum(t.get('mode') == name for t in td)} ${sum((t['pnl_usd'] or 0) for t in td if t.get('mode') == name):.2f}"
+            for name in ("paper", "live", "unknown")
+        ))
     # calibration: model P(Up) from ticks vs window outcomes
     outcome = {}
     for e in jsonl("events.jsonl"):
