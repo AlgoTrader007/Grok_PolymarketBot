@@ -202,6 +202,33 @@ Run this in a third terminal while `bot.py` is running. It only reads `logs\trad
 
 `--day` with no date is today in the config timezone. `--png` writes one image and exits. `--web` serves the same image at `http://127.0.0.1:8765/` on that machine only; open it in a browser on the Remote Desktop session. If the desktop window cannot open, use `--web`. A state file older than 5 seconds is marked STALE. A locked or half-written file is retried, and the chart keeps the last read that succeeded. Official settlements are the only rows on the realized line. Open positions are marked only when the state file has a bid or an explicit mark for them.
 
+## Dashboard
+
+The dashboard is the main analysis view. It shows the live picture from `view.py`, the official PnL from `pnl_chart.py`, skip reasons, breakdowns, and a trade table. It is read-only. It does not read `.env`, it does not import the trading loop, and it does not send orders. `pnl_chart.py` is unchanged.
+
+Times and date ranges are America/New_York (Eastern Time). Realized PnL counts only rows that pass `settlement.row_is_official`.
+
+From the checkout, in a terminal of its own:
+
+```text
+python dashboard.py
+```
+
+That binds `127.0.0.1:8766` and serves `http://127.0.0.1:8766/` on that machine only. Ctrl+C stops the dashboard and leaves `bot.py` running.
+
+```text
+python dashboard.py --port 8766
+python dashboard.py --host 127.0.0.1
+```
+
+On this VPS the same command is `.\.venv\Scripts\python.exe dashboard.py`.
+
+`--host` other than localhost prints a warning. The page is still read-only, but the logs would then be reachable on that interface. Leave the host at `127.0.0.1` unless you mean to share it.
+
+The chart library is the file `static/vendor/echarts.min.js` in this repository (Apache-2.0). The page is plain JavaScript. Node.js is not required, and the browser does not load a CDN.
+
+Open it while `bot.py` is running to fill the live panel. A state file older than 5 seconds is marked stale. Missing logs show an empty state. Turn off Live in the header to stop the refresh. Pick a date range and group by hour, day, week, or month. Max win and max loss open that trade. Each market links to `https://polymarket.com/event/<slug>`.
+
 ## Environment names
 
 Secrets are read from the process environment and, if present, from a local `.env` file. Existing process variables win over `.env`. The file is gitignored. Do not commit it, and do not paste key values into the repository, a pull request, or a chat.
@@ -304,11 +331,12 @@ Leave the kill file in place if the next start must not enter. Remove it first w
 | `view.py` | Reads `logs/state.json`. Skip reasons show in the blocked line and the side status |
 | `risk_report.py` | Official rows only. Green week does not enable live mode |
 | `skip_report.py` | Counts `price_floor`, `price_cap`, and other reasons in `logs/events/skips.jsonl` |
+| `dashboard.py` | Read-only browser dashboard on 127.0.0.1:8766. Does not send orders |
 
 Logs in `logs/`: `signals.jsonl`, `trades.jsonl`, `trades.csv`, `ticks.jsonl`, `events.jsonl`, `events/skips.jsonl` (entry skips, including `price_floor` and `price_cap`), `state.json`, and `execution_state.json` (intents and open positions). Timestamps are America/New_York (Eastern Time), the `timezone` in `config.toml`, shown with the numeric UTC offset.
 
 ## Tests
 
-`python -m pytest -q` covers config and geoblock refusal, the 0.30 ask floor, the 0.65 ask cap, the unchanged 0.05 edge, stake, stale data, both-side blocking, partial and rejected and ambiguous submits, duplicate prevention across a restart, official settlement retry, skip-reason counts, the compounded profits ladder (off by default; official rows, stake cap, and open-cost cap), and the Python-only command docs. The order API is mocked. GitHub Actions runs that suite on `windows-latest` and `ubuntu-latest` with Python 3.12.
+`python -m pytest -q` covers config and geoblock refusal, the 0.30 ask floor, the 0.65 ask cap, the unchanged 0.05 edge, stake, stale data, both-side blocking, partial and rejected and ambiguous submits, duplicate prevention across a restart, official settlement retry, skip-reason counts, the compounded profits ladder (off by default; official rows, stake cap, and open-cost cap), the dashboard data layer (Eastern Time ranges, the official filter, drawdown, redaction, and missing logs), and the Python-only command docs. The order API is mocked. GitHub Actions runs that suite on `windows-latest` and `ubuntu-latest` with Python 3.12.
 
 Not tested, on purpose: no funded account, no real order, no cancel against the production CLOB, no live geoblock pass from an allowed country, and no claim that the model would have made money. A FAK partial caused by the book moving is implemented and mocked; the production matching engine was not exercised.
