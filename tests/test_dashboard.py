@@ -1,6 +1,11 @@
 """Dashboard data layer: ET buckets, ranges, official rows, drawdown, redaction, missing files."""
 import json
+import logging
+import threading
+import urllib.error
+import urllib.request
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -413,3 +418,137 @@ def test_events_tail_partial_line_and_skip_reasons(tmp_path):
     yesterday = store.skips(Query(preset="yesterday"), now=NOW)
     assert yesterday["lines"] == 0
     assert yesterday["counts"]["price_floor"] == 0
+
+
+def test_bind_warning_and_local_hosts():
+    import dashboard
+
+    assert dashboard.host_is_local("127.0.0.1")
+    assert dashboard.host_is_local("localhost")
+    assert dashboard.host_is_local("::1")
+    assert dashboard.host_is_local("127.0.0.2")
+    assert not dashboard.host_is_local("0.0.0.0")
+    assert not dashboard.host_is_local("192.168.1.10")
+    assert dashboard.bind_warning("127.0.0.1") is None
+    warning = dashboard.bind_warning("0.0.0.0")
+    assert warning.startswith("WARNING:")
+    assert "does not place orders" in warning
+    source = Path(dashboard.__file__).read_text(encoding="utf-8")
+    assert "load_env_file" not in source
+    assert "os.environ" not in source
+    assert "import bot" not in source
+    assert "import live_exec" not in source
+    page = (Path(dashboard.__file__).resolve().parent / "static" / "index.html").read_text(encoding="utf-8")
+    assert "does not place orders" in page
+    assert "/static/vendor/echarts.min.js" in page
+    assert "cdn." not in page.lower()
+    vendor = Path(dashboard.__file__).resolve().parent / "static" / "vendor" / "echarts.min.js"
+    raw = vendor.read_bytes()
+    assert len(raw) > 100_000
+    assert b"Apache" in raw
+    assert b"heatmap" in raw
+
+
+def test_server_is_read_only_and_serves_the_page(tmp_path):
+    import dashboard
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "trades.csv").write_text(HEADER + _csv_row(
+        "2026-12-09T10:00:00-05:00", "2026-12-09T10:05:00-05:00", "WIN", "4",
+    ), encoding="utf-8")
+    store = Store(tmp_path, sleep=lambda _seconds: None)
+    server = dashboard.serve(store, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        assert server.server_address[0] == "127.0.0.1"
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as response:
+            page = response.read().decode("utf-8")
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/analytics?preset=all", timeout=5) as response:
+            body = json.loads(response.read().decode("utf-8"))
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/live", timeout=5) as response:
+            live = json.loads(response.read().decode("utf-8"))
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/static/js/main.js", timeout=5) as response:
+            script = response.read().decode("utf-8")
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/analytics?preset=nope", timeout=5)
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400
+            payload = json.loads(exc.read().decode("utf-8"))
+            assert payload["ok"] is False
+            assert payload["orders"] == "not sent"
+        else:
+            raise AssertionError("a bad range should be a 400")
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/static/../dashboard.py", timeout=5)
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 404
+        else:
+            raise AssertionError("paths outside static/ must not be served")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert "does not place orders" in page
+    assert "echarts.min.js" in page
+    assert body["orders"] == "not sent"
+    assert body["kpis"]["net"] == 4
+    assert body["kpis"]["trades"] == 1
+    assert live["missing"] is True
+    assert live["orders"] == "not sent"
+    assert "load_env_file" not in script
+
+
+class _Body:
+    def __init__(self, raise_after=None):
+        self.chunks = []
+        self.raise_after = raise_after
+
+    def write(self, data):
+        blob = bytes(data)
+        self.chunks.append(blob)
+        if self.raise_after is not None:
+            raise self.raise_after(10053, "An established connection was aborted")
+        return len(blob)
+
+
+def _web_handler(server, path):
+    handler = server.RequestHandlerClass.__new__(server.RequestHandlerClass)
+    handler.path = path
+    handler.close_connection = False
+    handler.events = []
+
+    def send_response(code, message=None):
+        handler.events.append(("status", code))
+
+    def send_header(key, value):
+        handler.events.append(("header", key))
+
+    def end_headers():
+        handler.events.append(("end",))
+
+    handler.send_response = send_response
+    handler.send_header = send_header
+    handler.end_headers = end_headers
+    return handler
+
+
+def test_aborted_dashboard_write_is_ignored(tmp_path, caplog):
+    import dashboard
+
+    server = dashboard.serve(Store(tmp_path, sleep=lambda _seconds: None), port=0)
+    try:
+        with caplog.at_level(logging.DEBUG, logger="dashboard"):
+            for exc_type in (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                handler = _web_handler(server, "/api/meta")
+                handler.wfile = _Body(raise_after=exc_type)
+                handler.do_GET()
+                assert handler.events[0] == ("status", 200)
+                assert ("status", 500) not in handler.events
+                assert handler.close_connection is True
+    finally:
+        server.server_close()
+    assert "request failed" not in caplog.text
+    assert "client closed the dashboard connection (ConnectionAbortedError)" in caplog.text
