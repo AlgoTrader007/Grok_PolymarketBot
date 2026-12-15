@@ -7,7 +7,7 @@ Green week = the 7 consecutive calendar days ending on --day, each with
 net paper PnL > 0 (a day with zero trades is NOT green). Prints PASS/FAIL.
 Also writes reports/<day>.md.
 """
-import argparse, csv, json, os, sys
+import argparse, csv, json, os, sys, tomllib
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -62,6 +62,17 @@ def jsonl(name):
     for line in open(p):
         try: yield json.loads(line)
         except Exception: continue
+
+
+def book_age_limit() -> float:
+    """Entry-gate book age from config.toml. Ticks older than this count as stale."""
+    with open(os.path.join(HERE, "config.toml"), "rb") as handle:
+        return float(tomllib.load(handle)["trader"]["max_book_age_s"])
+
+
+def tick_book_is_stale(tick, limit: float) -> bool:
+    sides = tick.get("sides") or {}
+    return any((side or {}).get("book_age", 0) > limit for side in sides.values())
 
 
 def max_dd(pnls):
@@ -149,9 +160,9 @@ def main(argv=None):
         if e.get("type") == "window_final": windows += 1
         if e.get("type") == "anomaly" or e.get("type", "").endswith("_error"):
             k = e.get("kind") or e["type"]; an[k] += 1; ex.setdefault(k, e)
-    stale = sum(1 for tk in jsonl("ticks.jsonl") if day_of(tk.get("ts_la")) == D and
-                any((s or {}).get("book_age", 0) > 30 for s in (tk.get("sides") or {}).values()))
-    if stale: an["stale_book_ticks(>30s)"] = stale
+    limit = book_age_limit()
+    stale = sum(1 for tk in jsonl("ticks.jsonl") if day_of(tk.get("ts_la")) == D and tick_book_is_stale(tk, limit))
+    if stale: an[f"stale_book_ticks(>{limit:g}s)"] = stale
     pr(); pr(f"Windows settled/logged: {windows} of 288")
     pr("Anomalies: " + (", ".join(f"{k}={v}" for k, v in sorted(an.items())) if an else "none"))
     for k, e in ex.items(): pr(f"  e.g. {k}: {json.dumps(e)[:220]}")

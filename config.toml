@@ -10,7 +10,8 @@ min_shares       = 5      # floor; the live book minimum is also required and ca
 min_secs_left    = 10     # no entries in the last N seconds
 min_secs_elapsed = 3      # wait until the window has opened
 max_feed_lag_s   = 6      # Chainlink data older than this, or a longer hole in the window, blocks entry
-max_book_age_s   = 30     # book older than this blocks entry
+max_book_age_s   = 8      # book older than this blocks entry
+book_resync_s    = 3      # REST-resync a book this old; must be less than max_book_age_s
 entries_per_side = 1      # retained for old configs; the bot still allows only one side per window
 fee_rate_default = 0.07   # crypto taker rate used only when Gamma omits feeSchedule.rate
 

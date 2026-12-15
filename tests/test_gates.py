@@ -188,6 +188,18 @@ def test_stale_feed_book_and_price_to_beat_block_entry():
     assert "ptb_stale" in gates.evaluate_entry(**_kw(ptb_fresh=False))["reasons"]
 
 
+def test_configured_book_age_blocks_at_8_1_and_passes_at_7_9():
+    import bot
+    limit = float(bot.TC["max_book_age_s"])
+    assert limit == 8
+    blocked = gates.evaluate_entry(**_kw(book_age_s=8.1, book_exchange_age_s=1, max_book_age_s=limit))
+    allowed = gates.evaluate_entry(**_kw(book_age_s=7.9, book_exchange_age_s=1, max_book_age_s=limit))
+    assert blocked["action"] == "skip"
+    assert "book_stale" in blocked["reasons"]
+    assert allowed["action"] == "enter"
+    assert "book_stale" not in allowed["reasons"]
+
+
 def test_one_direction_blocks_the_other_side_and_a_second_entry():
     other = gates.evaluate_entry(**_kw(side="Down", fair=0.60, occupied_side="Up"))
     same = gates.evaluate_entry(**_kw(occupied_side="Up"))
