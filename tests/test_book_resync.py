@@ -138,12 +138,15 @@ def test_clob_markets_refresh_stays_on_a_30s_timer(bot_state, monkeypatch):
     monkeypatch.setattr(bot, "jlog", lambda name, rec: logged.append(rec))
     session = _Session(body={})
     phase = {"n": 0}
+    stale = {"t": None}
 
     async def stop(seconds):
         phase["n"] += 1
         assert seconds == bot.BOOK_REST_POLL_S
         if phase["n"] == 1:
-            market["_clob_at"] = time.time() - 31
+            # Windows time.time() can repeat a timestamp inside a fast test.
+            stale["t"] = time.time() - 31
+            market["_clob_at"] = stale["t"]
             return
         if phase["n"] >= 3:
             raise _StopLoop
@@ -156,7 +159,8 @@ def test_clob_markets_refresh_stays_on_a_30s_timer(bot_state, monkeypatch):
     assert urls == ["https://clob.polymarket.com/clob-markets/cond-1"]
     assert session.calls[0][1] == 5
     assert logged == []
-    assert market["_clob_at"] > now
+    assert market["_clob_at"] != stale["t"]
+    assert market["_clob_at"] >= now
 
 
 def test_book_resync_must_be_shorter_than_max_book_age():
