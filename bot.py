@@ -29,6 +29,34 @@ import trade_store
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = tomllib.load(open(os.path.join(HERE, "config.toml"), "rb"))
 TC, SC, AC = CFG["trader"], CFG["scout"], CFG["app"]
+
+
+class ConfigError(ValueError):
+    """config.toml failed a startup check."""
+
+
+def validate_book_timing(trader) -> None:
+    """Require book_resync_s < max_book_age_s.
+
+    A quiet book is REST-resynced from book_resync_s. The entry gate rejects a
+    book older than max_book_age_s. The resync interval has to be shorter so a
+    valid book is refreshed before that gate can reject it.
+    """
+    try:
+        resync = float(trader["book_resync_s"])
+        max_age = float(trader["max_book_age_s"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ConfigError(
+            "config error: [trader] book_resync_s and max_book_age_s must be numbers"
+        ) from exc
+    if not resync < max_age:
+        raise ConfigError(
+            "config error: book_resync_s "
+            f"({resync:g}) must be less than max_book_age_s ({max_age:g})"
+        )
+
+
+validate_book_timing(TC)
 TZ = ZoneInfo(AC["timezone"])
 LOG = os.path.join(HERE, AC["log_dir"])
 os.makedirs(LOG, exist_ok=True)
@@ -607,44 +635,74 @@ async def book_ws_loop():
             await asyncio.sleep(2)
 
 
+# How often book_rest_loop wakes. One second is enough to REST-resync a book
+# within about a second of crossing book_resync_s, without polling the CLOB
+# on every tick. Requests stay gated by book_resync_s.
+BOOK_REST_POLL_S = 1.0
+
+
 async def book_rest_loop(session):
-    """Resync books by REST every 15s (and covers ws outages)."""
+    """REST-resync books that are at least book_resync_s old.
+
+    Wakes every BOOK_REST_POLL_S (1s) so a quiet book is fetched within about
+    a second of crossing that threshold. Each token is requested at most about
+    once per book_resync_s, and only when its book is missing or at least that
+    old. Covers the current window's Up and Down tokens and the next window's
+    tokens once that window is in S.markets (the same set the market websocket
+    subscribes). The current window's clob-markets refresh stays on its 30s
+    timer. The book request timeout stays 5s. Failures log book_rest_error.
+    """
+    attempted = {}
     while True:
-        now = int(time.time()); cur = now - now % WIN
+        second = int(time.time())
+        cur = second - second % WIN
+        resync_s = float(TC["book_resync_s"])
+        tokens = []
+        for start in (cur, cur + WIN):
+            market = S.markets.get(start)
+            if not market:
+                continue
+            for tok in (market["up"], market["down"]):
+                if tok and tok not in tokens:
+                    tokens.append(tok)
+        for tok in tokens:
+            now = time.time()
+            book = S.books.get(tok)
+            stamp = book.get("t") if book else None
+            if stamp is not None and now - stamp < resync_s:
+                continue
+            if now - attempted.get(tok, 0.0) < resync_s:
+                continue
+            attempted[tok] = now
+            try:
+                async with session.get(CLOB_BOOK + tok, timeout=aiohttp.ClientTimeout(total=5)) as response:
+                    payload = await response.json()
+                if "asks" in payload:
+                    apply_book(tok, payload.get("bids", []), payload.get("asks", []), payload)
+            except Exception as exc:
+                jlog("events.jsonl", {"type": "book_rest_error", "err": repr(exc)[:200]})
         mk = S.markets.get(cur)
-        if mk:
-            for tok in (mk["up"], mk["down"]):
-                b = S.books.get(tok)
-                if b and time.time() - b["t"] < 15:
-                    continue
-                try:
-                    async with session.get(CLOB_BOOK + tok, timeout=aiohttp.ClientTimeout(total=5)) as r:
-                        j = await r.json()
-                    if "asks" in j:
-                        apply_book(tok, j.get("bids", []), j.get("asks", []), j)
-                except Exception as exc:
-                    jlog("events.jsonl", {"type": "book_rest_error", "err": repr(exc)[:200]})
-            if mk.get("condition_id") and time.time() - mk.get("_clob_at", 0) > 30:
-                mk["_clob_at"] = time.time()
-                try:
-                    async with session.get("https://clob.polymarket.com/clob-markets/" + mk["condition_id"],
-                                           timeout=aiohttp.ClientTimeout(total=5)) as response:
-                        info = await response.json(content_type=None)
-                    fee = (info or {}).get("fd") or {}
-                    mk["clob_tick"] = info.get("mts")
-                    mk["clob_min_size"] = info.get("mos")
-                    # fd.r is the schedule rate. tbf, mbf, and base_fee stay unused.
-                    if gates.fee_rates_conflict(mk.get("fee_rate"), mk.get("fee_exp"), fee):
-                        mk["fee_conflict"] = True
-                        jlog("events.jsonl", {"type": "anomaly", "kind": "fee_conflict", "slug": mk["slug"],
-                                              "gamma": mk.get("fee_rate"), "clob": fee.get("r"),
-                                              "gamma_exp": mk.get("fee_exp"), "clob_exp": fee.get("e")})
-                    else:
-                        mk["fee_conflict"] = False
-                    mk["taker_delay"] = bool(info.get("itode"))
-                except Exception as exc:
-                    jlog("events.jsonl", {"type": "clob_market_error", "err": repr(exc)[:200]})
-        await asyncio.sleep(3)
+        if mk and mk.get("condition_id") and time.time() - mk.get("_clob_at", 0) > 30:
+            mk["_clob_at"] = time.time()
+            try:
+                async with session.get("https://clob.polymarket.com/clob-markets/" + mk["condition_id"],
+                                       timeout=aiohttp.ClientTimeout(total=5)) as response:
+                    info = await response.json(content_type=None)
+                fee = (info or {}).get("fd") or {}
+                mk["clob_tick"] = info.get("mts")
+                mk["clob_min_size"] = info.get("mos")
+                # fd.r is the schedule rate. tbf, mbf, and base_fee stay unused.
+                if gates.fee_rates_conflict(mk.get("fee_rate"), mk.get("fee_exp"), fee):
+                    mk["fee_conflict"] = True
+                    jlog("events.jsonl", {"type": "anomaly", "kind": "fee_conflict", "slug": mk["slug"],
+                                          "gamma": mk.get("fee_rate"), "clob": fee.get("r"),
+                                          "gamma_exp": mk.get("fee_exp"), "clob_exp": fee.get("e")})
+                else:
+                    mk["fee_conflict"] = False
+                mk["taker_delay"] = bool(info.get("itode"))
+            except Exception as exc:
+                jlog("events.jsonl", {"type": "clob_market_error", "err": repr(exc)[:200]})
+        await asyncio.sleep(BOOK_REST_POLL_S)
 
 
 # ---------------------------------------------------------------- Trader (paper)
@@ -1055,6 +1113,7 @@ async def _shutdown(broker):
 
 
 async def main():
+    validate_book_timing(TC)
     configure_runtime()
     broker = await _arm_live()
     jlog("events.jsonl", {"type": "start", "pid": os.getpid(), "mode": S.mode, "live_reason": S.live_reason,
