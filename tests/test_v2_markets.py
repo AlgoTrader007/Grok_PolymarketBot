@@ -265,6 +265,6 @@ def test_readme_describes_v2_and_keeps_the_configured_band():
     assert "A `v2` market is not traded." not in readme
     assert "positionIds" in readme
     assert "min_price        = 0.60" in config
-    assert "max_price        = 0.65" in config
+    assert "max_price        = 0.635" in config
     assert "edge_threshold   = 0.065" in config
     assert "enabled = false" in config

@@ -37,6 +37,10 @@ def _kw(**overrides):
         open_cost_usd=0,
         reserved_usd=0,
         max_open_cost_usd=75,
+        # Pins keep these cases on the band itself. Code defaults are a 1.5 cushion
+        # and one extra tick; those have their own tests.
+        depth_cushion_mult=1,
+        limit_price_extra_ticks=0,
     )
     base.update(overrides)
     return base
@@ -273,6 +277,110 @@ def test_freshness_helpers_reject_backfill_and_holes():
     assert not gates.window_has_feed_gap([1, 2, 3], 0, 3, 6)
     assert gates.point_is_fresh(100, 101, 104, 6)
     assert not gates.point_is_fresh(100, 130, 131, 6)
+
+
+def _defaults(**overrides):
+    """evaluate_entry kwargs with the code-default cushion and headroom."""
+    base = _kw()
+    base.pop("depth_cushion_mult")
+    base.pop("limit_price_extra_ticks")
+    base.update(overrides)
+    return base
+
+
+def test_depth_cushion_skips_a_book_that_covers_the_stake_but_not_the_cushion():
+    """$20 of valid asks covers a $15 stake and misses a 1.5 cushion. Both modes skip."""
+    short_kw = _defaults(asks=[(0.50, 40)])
+    paper = gates.evaluate_entry(**short_kw)
+    live = gates.evaluate_entry(**{**short_kw, "live": True, "live_entry_allowed": True})
+    assert paper["action"] == live["action"] == "skip"
+    assert paper["reasons"] == live["reasons"]
+    assert "insufficient_depth" in paper["reasons"]
+    assert paper["shares"] == live["shares"] == 0
+    assert paper["cost_usd"] == live["cost_usd"] == 0
+
+    # The same book is an entry when the cushion is 1. The order is still $15.
+    old = gates.evaluate_entry(**_kw(asks=[(0.50, 40)], depth_cushion_mult=1))
+    assert old["action"] == "enter"
+    assert abs(old["cost_usd"] - 15) < 0.02
+
+    # Exactly stake * 1.5 of displayed depth is enough, and the fill stays $15.
+    exact = gates.evaluate_entry(**_defaults(asks=[(0.50, 45)]))
+    assert exact["action"] == "enter"
+    assert abs(exact["cost_usd"] - 15) < 0.02
+    assert abs(exact["shares"] - 30) < 1e-6
+    assert abs(exact["vwap"] - 0.50) < 1e-9
+
+
+def test_limit_headroom_stays_inside_the_edge_the_cap_and_the_tick():
+    """One extra tick protects a FOK cap. The paper fill still uses the displayed asks."""
+    raised = gates.evaluate_entry(**_defaults(asks=[(0.50, 100)], fair=0.80))
+    assert raised["action"] == "enter"
+    assert raised["limit_price"] == 0.51
+    assert abs(raised["vwap"] - 0.50) < 1e-9
+    assert abs(raised["cost_usd"] - 15) < 0.02
+
+    # The next tick loses the edge, so the cap stays on the ask the stake consumes.
+    held = gates.evaluate_entry(**_defaults(asks=[(0.60, 100)], fair=0.67))
+    assert held["action"] == "enter"
+    assert held["limit_price"] == 0.60
+    assert abs(held["vwap"] - 0.60) < 1e-9
+
+    # Headroom cannot cross max_price, even when more ticks were requested.
+    capped = gates.evaluate_entry(**_defaults(
+        asks=[(0.64, 100)], fair=0.95, max_price=0.65, limit_price_extra_ticks=3,
+    ))
+    assert capped["action"] == "enter"
+    assert capped["limit_price"] == 0.65
+
+    # A candidate of 1.00 is not a price. The cap stays on the last valid tick.
+    under_one = gates.evaluate_entry(**_defaults(
+        asks=[(0.99, 100)], fair=0.995, max_price=0.999, min_price=0.30,
+        edge_threshold=0, limit_price_extra_ticks=2, tick="0.01",
+    ))
+    assert under_one["action"] == "enter"
+    assert under_one["limit_price"] == 0.99
+
+    # Two ticks are allowed when both still clear the edge and the cap.
+    two = gates.evaluate_entry(**_defaults(
+        asks=[(0.50, 100)], fair=0.90, limit_price_extra_ticks=2,
+    ))
+    assert two["limit_price"] == 0.52
+    assert abs(two["vwap"] - 0.50) < 1e-9
+
+    # No headroom when the operator sets zero, or when the tick is unknown.
+    flat = gates.evaluate_entry(**_defaults(asks=[(0.50, 100)], limit_price_extra_ticks=0))
+    assert flat["limit_price"] == 0.50
+    unknown = gates.evaluate_entry(**_defaults(asks=[(0.50, 100)], tick=None))
+    assert unknown["action"] == "enter"
+    assert unknown["limit_price"] == 0.50
+    live_unknown = gates.evaluate_entry(**_defaults(
+        asks=[(0.50, 100)], tick=None, live=True, live_entry_allowed=True,
+    ))
+    assert "constraints_unknown" in live_unknown["reasons"]
+    assert live_unknown["limit_price"] == 0.50
+
+
+def test_multi_level_fill_keeps_the_displayed_vwap_and_raises_the_cap_one_tick():
+    """The stake consumes 0.50 then 0.60. The live cap may sit at 0.61. VWAP does not."""
+    plan = gates.evaluate_entry(**_defaults(
+        asks=[(0.50, 20), (0.60, 40)], fair=0.90,
+    ))
+    assert plan["action"] == "enter"
+    assert plan["limit_price"] == 0.61
+    assert plan["vwap"] < 0.60
+    assert abs(plan["vwap"] - (15 / (20 + 5 / 0.60))) < 1e-6
+    assert abs(plan["cost_usd"] - 15) < 0.02
+    assert plan["best_ask"] == 0.50
+
+    paper = gates.evaluate_entry(**_defaults(asks=[(0.50, 20), (0.60, 40)], fair=0.90, live=False))
+    live = gates.evaluate_entry(**_defaults(
+        asks=[(0.50, 20), (0.60, 40)], fair=0.90, live=True, live_entry_allowed=True,
+    ))
+    assert paper["action"] == live["action"] == "enter"
+    assert paper["shares"] == live["shares"]
+    assert paper["vwap"] == live["vwap"]
+    assert paper["limit_price"] == live["limit_price"]
 
 
 def test_geoblock_fails_closed():

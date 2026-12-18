@@ -21,6 +21,109 @@ import settlement
 import trade_store
 
 CONFIRM_VALUE = "YES"
+# Planned snapshot stored on each live intent. Actuals are added when the attempt ends.
+PLANNED_FIELDS = (
+    "planned_shares",
+    "planned_vwap",
+    "planned_cost_usd",
+    "planned_best_ask",
+    "planned_limit_price",
+    "planned_edge",
+    "order_type",
+    "depth_cushion_mult",
+)
+
+
+def normalize_order_type(value) -> str:
+    """Market-buy type. Blank means FOK. FAK stays FAK when it is set."""
+    text = str(value or "").strip().upper()
+    return text or "FOK"
+
+
+def _opt_float(value):
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _round_opt(value, places: int = 6):
+    number = _opt_float(value)
+    if number is None:
+        return None
+    return round(number, places)
+
+
+def _planned_from_spec(spec: dict) -> dict:
+    """Copy the planned fill onto an intent. A missing order type stays unset."""
+    raw_type = spec.get("order_type")
+    return {
+        "planned_shares": _round_opt(spec.get("planned_shares")),
+        "planned_vwap": _round_opt(spec.get("planned_vwap")),
+        "planned_cost_usd": _round_opt(spec.get("planned_cost_usd")),
+        "planned_best_ask": _round_opt(spec.get("planned_best_ask")),
+        "planned_limit_price": _round_opt(spec.get("planned_limit_price")),
+        "planned_edge": _round_opt(spec.get("planned_edge")),
+        "order_type": normalize_order_type(raw_type) if raw_type not in (None, "") else None,
+        "depth_cushion_mult": _round_opt(spec.get("depth_cushion_mult"), 4),
+    }
+
+
+def fill_quality_report(planned: dict | None, *, actual_shares, actual_cost, reason=None, order_type=None) -> dict:
+    """Planned book versus the fill this attempt actually got.
+
+    `price_slippage` is `actual_vwap - planned_vwap`. A miss has no VWAP, so
+    slippage stays None. `share_fill_ratio` is 0 when the plan had a size and
+    nothing filled. A generic reject on a FOK order is reported as `fok_not_filled`.
+    """
+    planned = planned or {}
+    kind = normalize_order_type(order_type or planned.get("order_type"))
+    planned_shares = _opt_float(planned.get("planned_shares"))
+    planned_vwap = _opt_float(planned.get("planned_vwap"))
+    shares = _opt_float(actual_shares)
+    cost = _opt_float(actual_cost)
+    if shares is None:
+        shares = 0.0
+    if cost is None:
+        cost = 0.0
+    actual_vwap = (cost / shares) if shares > 0 else None
+    slippage = (actual_vwap - planned_vwap) if actual_vwap is not None and planned_vwap is not None else None
+    ratio = (shares / planned_shares) if planned_shares else None
+    miss = None
+    if shares <= 0:
+        text = str(reason or "").strip()
+        if not text or text in {"rejected", "unmatched", "not_filled"}:
+            miss = "fok_not_filled" if kind == "FOK" else (text or "not_filled")
+        else:
+            miss = text
+    if planned.get("planned_limit_price") is not None:
+        planned_limit = planned.get("planned_limit_price")
+    else:
+        planned_limit = planned.get("limit_price")
+    if planned.get("planned_edge") is not None:
+        planned_edge = planned.get("planned_edge")
+    elif "planned_edge" not in planned:
+        planned_edge = planned.get("edge")
+    else:
+        planned_edge = None
+    return {
+        "planned_shares": _round_opt(planned_shares),
+        "planned_vwap": _round_opt(planned_vwap),
+        "planned_cost_usd": _round_opt(planned.get("planned_cost_usd")),
+        "planned_best_ask": _round_opt(planned.get("planned_best_ask")),
+        "planned_limit_price": _round_opt(planned_limit),
+        "planned_edge": _round_opt(planned_edge),
+        "order_type": kind,
+        "depth_cushion_mult": _round_opt(planned.get("depth_cushion_mult"), 4),
+        "actual_shares": round(shares, 6),
+        "actual_vwap": _round_opt(actual_vwap),
+        "actual_cost_usd": round(cost, 6),
+        "price_slippage": _round_opt(slippage),
+        "share_fill_ratio": _round_opt(ratio),
+        "reason": miss,
+    }
 LIVE_ENV_NAMES = (
     "POLYBTC_LIVE_CONFIRM",
     "POLYMARKET_PRIVATE_KEY",
@@ -78,7 +181,7 @@ def live_config(cfg: dict, environ: dict) -> dict:
         "requested": requested,
         "ready": ready,
         "reasons": reasons,
-        "order_type": str(live.get("order_type") or "FAK"),
+        "order_type": normalize_order_type(live.get("order_type")),
         "max_open_cost_usd": float(live.get("max_open_cost_usd", 75)),
         "max_attempts": int(live.get("max_attempts_per_window", 2)),
         "submit_timeout_s": float(live.get("submit_timeout_s", 20)),
@@ -268,6 +371,7 @@ class ExecutionBook:
             "fee_usd": 0.0,
             "created_ts": time.time(),
             "entry_time_la": spec.get("entry_time_la"),
+            **_planned_from_spec(spec),
         }
         self.intents.append(intent)
         self.save()
@@ -298,7 +402,7 @@ class ExecutionBook:
             "token_id": intent["token_id"],
             "shares": round(shares, 6),
             "ask_vwap": round(cost / shares, 6) if shares else None,
-            "best_ask": intent.get("limit_price"),
+            "best_ask": intent.get("planned_best_ask") if intent.get("planned_best_ask") is not None else intent.get("limit_price"),
             "cost_usd": round(cost, 6),
             "fee_usd": round(fee, 6),
             "fee_per_share": round(fee / shares, 6) if shares else 0.0,
@@ -314,6 +418,8 @@ class ExecutionBook:
             "order_id": intent.get("order_id"),
             "settlement": "unresolved",
         }
+        if intent.get("fill_quality"):
+            position["fill_quality"] = intent["fill_quality"]
         self.positions.append(position)
         self.save()
         trade_store.upsert_position(self.path.parent, position)
@@ -396,6 +502,7 @@ class Engine:
         self._geo_mono = 0.0
         self._geo_ok = None
         self._geo_reason = "not_checked"
+        self._quality_notes = None
 
     def adopt_logs(self, restored: dict) -> None:
         if self.book.positions or self.book.intents:
@@ -445,24 +552,67 @@ class Engine:
         self.block_reason = "ok"
         return True
 
+    def _mark_outcome(self, intent_id: str, *, actual_shares, actual_cost, reason=None, **fields) -> dict:
+        """Store a terminal fill or miss, including planned versus actual quality."""
+        intent = self.book._intent(intent_id)
+        fields.pop("fill_quality", None)
+        raw_type = fields.pop("order_type", None)
+        order_type = normalize_order_type(raw_type or intent.get("order_type") or self.limits.get("order_type"))
+        stored_reason = reason if reason is not None else fields.get("reason")
+        if stored_reason is not None and "reason" not in fields:
+            fields["reason"] = stored_reason
+        quality = fill_quality_report(
+            intent,
+            actual_shares=actual_shares,
+            actual_cost=actual_cost,
+            reason=stored_reason,
+            order_type=order_type,
+        )
+        updated = self.book.mark(intent_id, order_type=order_type, fill_quality=quality, **fields)
+        notes = self._quality_notes
+        if isinstance(notes, list):
+            notes.append({
+                "id": intent_id,
+                "slug": updated.get("slug"),
+                "side": updated.get("side"),
+                "status": updated.get("status"),
+                "reason": updated.get("reason"),
+                "order_id": updated.get("order_id"),
+                "fill_quality": quality,
+            })
+        return updated
+
     async def submit(self, intent_id: str) -> dict:
         intent = self.book._intent(intent_id)
+        order_type = normalize_order_type(intent.get("order_type") or self.limits.get("order_type"))
         if self.book.kill_latched(self.limits.get("kill_env", False)):
-            return self.book.mark(intent_id, status="not_sent", reason="kill_switch")
+            return self._mark_outcome(
+                intent_id, actual_shares=0, actual_cost=0, reason="kill_switch",
+                status="not_sent", order_type=order_type,
+            )
         allowed = await self.refresh_eligibility(force=False)
         if not allowed:
-            return self.book.mark(intent_id, status="not_sent", reason=self.block_reason)
+            return self._mark_outcome(
+                intent_id, actual_shares=0, actual_cost=0, reason=self.block_reason,
+                status="not_sent", order_type=order_type,
+            )
         try:
             prepared = await self.broker.prepare_buy(
                 asset_id=intent["token_id"],
                 amount=f"{float(intent['stake_usd']):.2f}",
                 max_price=f"{float(intent['limit_price']):.4f}".rstrip("0").rstrip("."),
-                order_type=self.limits.get("order_type") or "FAK",
+                order_type=order_type,
             )
         except NotSent as exc:
-            return self.book.mark(intent_id, status="not_sent", reason=exc.reason)
+            return self._mark_outcome(
+                intent_id, actual_shares=0, actual_cost=0, reason=exc.reason,
+                status="not_sent", order_type=order_type,
+            )
         except Exception as exc:
-            return self.book.mark(intent_id, status="not_sent", reason=type(exc).__name__)
+            return self._mark_outcome(
+                intent_id, actual_shares=0, actual_cost=0, reason=type(exc).__name__,
+                status="not_sent", order_type=order_type,
+            )
         self.book.mark(
             intent_id,
             status="submitting",
@@ -470,6 +620,7 @@ class Engine:
             signed_maker=prepared.get("signed_maker"),
             signed_taker=prepared.get("signed_taker"),
             submit_started=time.time(),
+            order_type=order_type,
         )
         try:
             result = await asyncio.wait_for(
@@ -477,7 +628,10 @@ class Engine:
                 timeout=float(self.limits.get("submit_timeout_s") or 20),
             )
         except NotSent as exc:
-            return self.book.mark(intent_id, status="not_sent", reason=exc.reason)
+            return self._mark_outcome(
+                intent_id, actual_shares=0, actual_cost=0, reason=exc.reason,
+                status="not_sent", order_type=order_type,
+            )
         except (asyncio.TimeoutError, AmbiguousSubmit, TimeoutError):
             return self.book.mark(intent_id, status="submit_unknown", reason="submit_timeout")
         except Exception:
@@ -485,13 +639,15 @@ class Engine:
         return self._apply_result(intent_id, result)
 
     def _apply_result(self, intent_id: str, result: dict) -> dict:
-        intent = self.book._intent(intent_id)
         disposition = result.get("disposition")
         if disposition == "rejected":
-            return self.book.mark(
+            reason = str(result.get("error") or "rejected")[:180]
+            return self._mark_outcome(
                 intent_id,
+                actual_shares=0,
+                actual_cost=0,
+                reason=reason,
                 status="rejected" if result.get("order_id") is None else "unmatched",
-                reason=str(result.get("error") or "rejected")[:180],
                 order_id=result.get("order_id"),
             )
         if disposition == "ambiguous":
@@ -504,7 +660,10 @@ class Engine:
         if status == "matched" and fill and Decimal(str(fill.get("shares") or 0)) > 0:
             return self._lock_fill(intent_id, fill, order_id, fill.get("basis") or "response")
         if status in {"unmatched", "rejected"} or (fill and Decimal(str(fill.get("shares") or 0)) == 0 and fill.get("basis") != "zero"):
-            return self.book.mark(intent_id, status="unmatched", order_id=order_id, reason=status or "unmatched")
+            return self._mark_outcome(
+                intent_id, actual_shares=0, actual_cost=0, reason=status or "unmatched",
+                status="unmatched", order_id=order_id,
+            )
         if status == "matched":
             return self.book.mark(intent_id, status="delayed", order_id=order_id, reason="matched_without_amounts")
         return self.book.mark(intent_id, status="submit_unknown", order_id=order_id, reason="unrecognized_status")
@@ -514,9 +673,13 @@ class Engine:
         shares = Decimal(str(fill["shares"]))
         cost = Decimal(str(fill["cost_usd"]))
         fee = _fee_for(shares, cost, Decimal(str(intent["fee_rate"])), Decimal(str(intent["fee_exp"])))
-        self.book.mark(
+        status = "filled" if cost + Decimal("0.01") >= Decimal(str(intent["stake_usd"])) else "partial"
+        self._mark_outcome(
             intent_id,
-            status="filled" if cost + Decimal("0.01") >= Decimal(str(intent["stake_usd"])) else "partial",
+            actual_shares=float(shares),
+            actual_cost=float(cost),
+            reason=None,
+            status=status,
             order_id=order_id,
             shares=float(shares),
             cost_usd=float(cost),
@@ -526,16 +689,28 @@ class Engine:
         self.book.record_position_from_intent(intent_id)
         return self.book._intent(intent_id)
 
-    async def reconcile_open(self) -> None:
-        """Resolve in-flight intents before any new submit. Unknown stays unknown."""
-        for intent in list(self.book.intents):
-            status = intent.get("status")
-            if status == "reserved":
-                self.book.mark(intent["id"], status="not_sent", reason="restart_before_submit")
-                continue
-            if status not in {"submitting", "submit_unknown", "delayed", "accepted"}:
-                continue
-            await self._reconcile_one(intent)
+    async def reconcile_open(self) -> list[dict]:
+        """Resolve in-flight intents before any new submit. Unknown stays unknown.
+
+        Returns the attempts that reached a fill or a confirmed miss on this pass.
+        """
+        noted: list[dict] = []
+        self._quality_notes = noted
+        try:
+            for intent in list(self.book.intents):
+                status = intent.get("status")
+                if status == "reserved":
+                    self._mark_outcome(
+                        intent["id"], actual_shares=0, actual_cost=0,
+                        reason="restart_before_submit", status="not_sent",
+                    )
+                    continue
+                if status not in {"submitting", "submit_unknown", "delayed", "accepted"}:
+                    continue
+                await self._reconcile_one(intent)
+        finally:
+            self._quality_notes = None
+        return noted
 
     async def _reconcile_one(self, intent: dict) -> None:
         intent_id = intent["id"]
@@ -567,7 +742,10 @@ class Engine:
                 )
                 return
             if order_status in {"CANCELED", "CANCELLED", "UNMATCHED", "REJECTED"}:
-                self.book.mark(intent_id, status="unmatched", order_id=order.get("id") or order_id, reason=order_status)
+                self._mark_outcome(
+                    intent_id, actual_shares=0, actual_cost=0, reason=order_status,
+                    status="unmatched", order_id=order.get("id") or order_id,
+                )
                 return
             if order_status in {"LIVE", "DELAYED", "OPEN"}:
                 try:
@@ -596,7 +774,9 @@ class Engine:
         if opens:
             self.book.mark(intent_id, status="submit_unknown", reason="unmatched_open_order")
             return
-        self.book.mark(intent_id, status="absent", reason="confirmed_not_placed")
+        self._mark_outcome(
+            intent_id, actual_shares=0, actual_cost=0, reason="confirmed_not_placed", status="absent",
+        )
 
     async def _match_open_order(self, intent: dict):
         orders = await self.broker.list_open_orders(intent["token_id"])

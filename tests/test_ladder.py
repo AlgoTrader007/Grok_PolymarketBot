@@ -289,7 +289,7 @@ def test_disabled_ladder_stake_is_size_usd_and_paths_stay(monkeypatch):
     _off_code, off_text = bot.format_check(off, {}, kill_exists=False, env_file_exists=False)
     assert "ladder: off, fixed stake $15" in off_text
     assert "min_price: 0.60" in text
-    assert "max_price: 0.65" in text
+    assert "max_price: 0.635" in text
     assert "edge_threshold: 0.065" in text
     assert "mode: paper" in text
 
