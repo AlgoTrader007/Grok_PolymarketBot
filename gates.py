@@ -16,6 +16,10 @@ DUST_USD = Decimal("0.01")
 DEFAULT_MIN_PRICE = 0.30
 DEFAULT_MAX_PRICE = 0.65
 DEFAULT_EDGE_THRESHOLD = 0.05
+# Displayed depth must cover stake * this. The order itself stays the stake.
+DEFAULT_DEPTH_CUSHION_MULT = 1.5
+# Live cap may sit this many ticks above the last ask the stake consumes.
+DEFAULT_LIMIT_PRICE_EXTRA_TICKS = 1
 OFFICIAL_GEOBLOCK_URL = "https://polymarket.com/api/geoblock"
 PROXY_ENV_NAMES = (
     "HTTP_PROXY",
@@ -257,18 +261,80 @@ def proxy_env_set(environ: dict) -> list[str]:
     return [name for name in PROXY_ENV_NAMES if str(environ.get(name) or "").strip()]
 
 
-def trader_band(trader: dict | None) -> dict:
-    """Resolve the ask floor, ask cap, and minimum edge.
+def resolve_depth_cushion(value) -> Decimal:
+    """Stake multiplier for the depth check. Unusable values use 1.5.
 
-    `min_price`, `max_price`, and `edge_threshold` stay configurable. Missing keys
-    use the code defaults (0.30, 0.65, and 0.05). An explicit value, including 0,
-    is kept. Paper and live both read this so the band cannot diverge.
+    The order size stays the stake. This only decides whether the displayed
+    book is thick enough. A number below 1 is not used.
+    """
+    number = _d(value)
+    if number is None or not number.is_finite() or number < 1:
+        return Decimal(str(DEFAULT_DEPTH_CUSHION_MULT))
+    return number
+
+
+def resolve_extra_ticks(value) -> int:
+    """Whole ticks the live cap may sit above the last ask the stake needs.
+
+    Unusable values use 1. A negative or fractional value is not used.
+    """
+    if isinstance(value, bool):
+        return DEFAULT_LIMIT_PRICE_EXTRA_TICKS
+    number = _d(value)
+    if number is None or not number.is_finite() or number < 0 or number != number.to_integral_value():
+        return DEFAULT_LIMIT_PRICE_EXTRA_TICKS
+    return int(number)
+
+
+def raise_limit_price(
+    limit: Decimal | None,
+    tick: Decimal | None,
+    extra_ticks: int,
+    cap: Decimal,
+    fair: Decimal,
+    rate: Decimal,
+    exponent: Decimal,
+    edge_need: Decimal,
+) -> Decimal | None:
+    """Highest tick at or above `limit` that stays inside the band and the edge.
+
+    Walks up at most `extra_ticks` steps of `tick`. A missing tick does not move
+    the price. Stops at the first candidate that is above `cap`, not strictly
+    below 1, off the tick, or short of `edge_need` after the fee. Inside this
+    band a higher price has less edge, so the last price that passed is the
+    highest that passes.
+    """
+    if limit is None or tick is None or tick <= 0 or extra_ticks <= 0:
+        return limit
+    best = limit
+    for step in range(1, int(extra_ticks) + 1):
+        candidate = limit + tick * step
+        if candidate >= 1 or candidate > cap or not on_tick(candidate, tick):
+            break
+        per = fee_per_share(candidate, rate, exponent)
+        if fair - (candidate + per) < edge_need:
+            break
+        best = candidate
+    return best
+
+
+def trader_band(trader: dict | None) -> dict:
+    """Resolve the ask band, the depth cushion, and the limit-price headroom.
+
+    Missing keys use the code defaults (floor 0.30, cap 0.65, edge 0.05, cushion
+    1.5, one extra tick). An explicit price or edge, including 0, is kept. Paper
+    and live both read this so the entry decision cannot diverge. Config loading
+    rejects a cushion below 1 and a non-integer tick count before any entry.
     """
     trader = trader or {}
+    cushion = trader["depth_cushion_mult"] if "depth_cushion_mult" in trader else DEFAULT_DEPTH_CUSHION_MULT
+    ticks = trader["limit_price_extra_ticks"] if "limit_price_extra_ticks" in trader else DEFAULT_LIMIT_PRICE_EXTRA_TICKS
     return {
         "min_price": float(trader["min_price"]) if "min_price" in trader else DEFAULT_MIN_PRICE,
         "max_price": float(trader["max_price"]) if "max_price" in trader else DEFAULT_MAX_PRICE,
         "edge_threshold": float(trader["edge_threshold"]) if "edge_threshold" in trader else DEFAULT_EDGE_THRESHOLD,
+        "depth_cushion_mult": float(resolve_depth_cushion(cushion)),
+        "limit_price_extra_ticks": resolve_extra_ticks(ticks),
     }
 
 
@@ -306,6 +372,8 @@ def evaluate_entry(
     open_cost_usd: float = 0.0,
     reserved_usd: float = 0.0,
     max_open_cost_usd: float = 0.0,
+    depth_cushion_mult: float = DEFAULT_DEPTH_CUSHION_MULT,
+    limit_price_extra_ticks: int = DEFAULT_LIMIT_PRICE_EXTRA_TICKS,
 ) -> dict:
     """Decide whether one side may be entered. A skip never returns a reduced stake.
 
@@ -313,8 +381,16 @@ def evaluate_entry(
     not ask plus fee. Exactly min_price (default 0.30) and exactly max_price
     (default 0.65) are allowed. A best ask strictly below the floor skips the
     whole entry with `price_floor`, even when a higher ask sits behind it: a
-    fill-and-kill buy takes the cheapest asks up to the cap and would buy the
+    marketable buy takes the cheapest asks up to the cap and would buy the
     cheap quote. A best ask strictly above the cap skips with `price_cap`.
+
+    Valid asks (inside the band, on the tick, and clearing the edge) must cover
+    `size_usd * depth_cushion_mult` or the side is `insufficient_depth`. The
+    returned shares, cost, and VWAP are still the stake, not the cushion, and
+    they use the displayed ask prices. `limit_price` may then rise by whole
+    ticks, and only while each candidate stays at or below the cap, below 1,
+    on the tick, and still clears the edge. A missing tick does not raise it.
+    Paper and live call this same function.
     """
     rate = Decimal(str(fee_rate))
     exponent = Decimal(str(fee_exp))
@@ -323,6 +399,9 @@ def evaluate_entry(
     edge_need = Decimal(str(edge_threshold))
     stake = Decimal(str(size_usd))
     fair_d = Decimal(str(fair))
+    cushion = resolve_depth_cushion(depth_cushion_mult)
+    extra_ticks = resolve_extra_ticks(limit_price_extra_ticks)
+    depth_need = stake * cushion
     tick_d = _d(tick)
     min_size = strictest_min_size(min_order_size, min_shares)
     reasons: list[str] = []
@@ -367,6 +446,7 @@ def evaluate_entry(
     shares = Decimal(0)
     cost = Decimal(0)
     fee = Decimal(0)
+    depth_cost = Decimal(0)
     saw_off_tick = False
     asks = sorted(asks, key=lambda item: (item[0] is None, item[0]))
     for raw_price, raw_size in asks:
@@ -404,15 +484,16 @@ def evaluate_entry(
             best_size = size
         if edge < edge_need:
             break
+        # Full size at this price counts as depth. The fill stops at the stake.
+        depth_cost += size * price
         room = stake - cost
-        if room <= 0:
-            break
-        take = min(size, room / price)
-        shares += take
-        cost += take * price
-        fee += take * per
-        limit_price = price
-        if cost + DUST_USD >= stake:
+        if room > 0:
+            take = min(size, room / price)
+            shares += take
+            cost += take * price
+            fee += take * per
+            limit_price = price
+        if cost + DUST_USD >= stake and depth_cost + DUST_USD >= depth_need:
             break
     fee = quantize_fee(fee)
     if best is None and not asks:
@@ -427,7 +508,7 @@ def evaluate_entry(
         level_reason = "edge"
     elif saw_off_tick and cost + DUST_USD < stake:
         level_reason = "off_tick"
-    elif cost + DUST_USD < stake:
+    elif cost + DUST_USD < stake or depth_cost + DUST_USD < depth_need:
         level_reason = "insufficient_depth"
     elif min_size is not None and shares < min_size:
         level_reason = "below_min_size"
@@ -435,8 +516,13 @@ def evaluate_entry(
         level_reason = None
     if level_reason:
         reasons.append(level_reason)
-    # Never intentionally size below the configured stake.
-    if cost + DUST_USD < stake:
+    # The cushion is a gate, not a larger order. Headroom is only a higher cap.
+    book_short = cost + DUST_USD < stake or depth_cost + DUST_USD < depth_need
+    if not book_short and limit_price is not None:
+        limit_price = raise_limit_price(
+            limit_price, tick_d, extra_ticks, cap, fair_d, rate, exponent, edge_need,
+        )
+    if book_short:
         shares = Decimal(0)
         cost = Decimal(0)
         fee = Decimal(0)

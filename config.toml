@@ -14,6 +14,8 @@ max_book_age_s   = 8      # book older than this blocks entry
 book_resync_s    = 3      # REST-resync a book this old; must be less than max_book_age_s
 entries_per_side = 1      # retained for old configs; the bot still allows only one side per window
 fee_rate_default = 0.07   # crypto taker rate used only when Gamma omits feeSchedule.rate
+depth_cushion_mult = 1.5  # valid asks must cover stake * this; the order stays size_usd. Must be >= 1
+limit_price_extra_ticks = 1 # live cap may rise this many whole ticks above the last ask, while edge and the cap still hold
 
 [ladder]
 # Compounded profits ladder (ladder.py). Off by default: the stake stays size_usd.
@@ -36,7 +38,7 @@ start_time         = ""       # ISO time to count from; empty = first start (log
 
 [live]
 enabled = false                 # must also set POLYBTC_LIVE_CONFIRM=YES in the local environment
-order_type = "FAK"              # market buy: fill what is still available at or below the price cap, cancel the rest
+order_type = "FOK"              # all-or-nothing at or below limit_price. Set "FAK" to allow a partial fill
 max_open_cost_usd = 250        # unsettled fill cost plus reserved stake
 max_attempts_per_window = 2     # a retry is allowed only after a confirmed zero-fill, same side only
 submit_timeout_s = 20

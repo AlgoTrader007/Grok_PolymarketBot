@@ -57,6 +57,42 @@ def validate_book_timing(trader) -> None:
 
 
 validate_book_timing(TC)
+
+
+def validate_trader_fill(trader) -> None:
+    """Require a depth cushion of at least 1 and a whole number of extra ticks.
+
+    Missing keys are valid. The gate then uses 1.5 and 1. A present value that
+    is not a number >= 1, or not an integer >= 0, refuses to start.
+    """
+    trader = trader or {}
+    if "depth_cushion_mult" in trader:
+        raw = trader["depth_cushion_mult"]
+        if (
+            isinstance(raw, bool)
+            or not isinstance(raw, (int, float))
+            or not math.isfinite(float(raw))
+            or float(raw) < 1
+        ):
+            raise ConfigError(
+                "config error: [trader] depth_cushion_mult must be a number >= 1.0"
+            )
+    if "limit_price_extra_ticks" in trader:
+        raw = trader["limit_price_extra_ticks"]
+        whole = False
+        if isinstance(raw, bool):
+            whole = False
+        elif isinstance(raw, int):
+            whole = raw >= 0
+        elif isinstance(raw, float) and math.isfinite(raw) and raw.is_integer():
+            whole = raw >= 0
+        if not whole:
+            raise ConfigError(
+                "config error: [trader] limit_price_extra_ticks must be an integer >= 0"
+            )
+
+
+validate_trader_fill(TC)
 TZ = ZoneInfo(AC["timezone"])
 LOG = os.path.join(HERE, AC["log_dir"])
 os.makedirs(LOG, exist_ok=True)
@@ -809,6 +845,8 @@ def trader_eval(force=False):
             fair=side_fair, asks=asks, fee_rate=mk["fee_rate"], fee_exp=mk["fee_exp"],
             max_price=band["max_price"], min_price=band["min_price"], edge_threshold=band["edge_threshold"],
             size_usd=stake,
+            depth_cushion_mult=band["depth_cushion_mult"],
+            limit_price_extra_ticks=band["limit_price_extra_ticks"],
             min_shares=TC["min_shares"], tick=_venue_tick(mk, book), min_order_size=_venue_min(mk, book),
             book_age_s=(now - book["t"]) if book.get("t") else None, book_exchange_age_s=exch_age,
             max_book_age_s=TC["max_book_age_s"], feed_fresh=feed_fresh, ptb_fresh=bool(mk.get("ptb_fresh")),
@@ -865,11 +903,27 @@ def trader_eval(force=False):
                 "fee_rate": mk["fee_rate"], "fee_exp": mk["fee_exp"], "fair_prob": round(side_fair, 4),
                 "edge": round(plan["net_edge"], 4), "price_to_beat": fair["K"], "secs_left": round(secs_left, 1),
                 "sigma_ann": round(model.sec_to_ann(S.sigma), 3), "entry_time_la": la(now),
+                "planned_shares": plan["shares"], "planned_vwap": plan["vwap"],
+                "planned_cost_usd": plan["cost_usd"], "planned_best_ask": plan["best_ask"],
+                "planned_limit_price": plan["limit_price"],
+                "planned_edge": None if plan["net_edge"] is None else round(plan["net_edge"], 6),
+                "order_type": live_exec.normalize_order_type(S.limits.get("order_type")),
+                "depth_cushion_mult": band["depth_cushion_mult"],
             }, attempts)
             if intent:
                 S.pending_submits.append(intent["id"])
-                jlog("trades.jsonl", {"type": "live_intent", "id": intent["id"], "slug": mk["slug"], "side": side,
-                                      "limit_price": plan["limit_price"], "stake_usd": stake})
+                jlog("trades.jsonl", {
+                    "type": "live_intent", "id": intent["id"], "slug": mk["slug"], "side": side,
+                    "limit_price": plan["limit_price"], "stake_usd": stake,
+                    "planned_shares": intent.get("planned_shares"),
+                    "planned_vwap": intent.get("planned_vwap"),
+                    "planned_cost_usd": intent.get("planned_cost_usd"),
+                    "planned_best_ask": intent.get("planned_best_ask"),
+                    "planned_limit_price": intent.get("planned_limit_price"),
+                    "planned_edge": intent.get("planned_edge"),
+                    "order_type": intent.get("order_type"),
+                    "depth_cushion_mult": intent.get("depth_cushion_mult"),
+                })
             continue
         shares = plan["shares"]
         pos = {"slug": mk["slug"], "start": cur, "end": mk["end"], "side": side, "shares": round(shares, 4),
@@ -1019,10 +1073,7 @@ async def execution_loop():
             intent_id = S.pending_submits.pop(0)
             result = await S.engine.submit(intent_id)
             _sync()
-            jlog("trades.jsonl", {"type": "live_submit", "id": intent_id, "status": result.get("status"),
-                                  "reason": result.get("reason"), "order_id": result.get("order_id"),
-                                  "shares": result.get("shares"), "cost_usd": result.get("cost_usd"),
-                                  "cost_basis": result.get("cost_basis")})
+            jlog("trades.jsonl", _live_attempt_log("live_submit", intent_id, result))
         else:
             await asyncio.sleep(0.2)
 
@@ -1095,7 +1146,15 @@ async def _arm_live():
         await S.engine.refresh_eligibility(force=True)
     S.mode = "live" if S.engine.entry_allowed else "live_blocked"
     S.live_reason = S.engine.block_reason
-    await S.engine.reconcile_open()
+    for item in await S.engine.reconcile_open():
+        jlog("trades.jsonl", _live_attempt_log("live_fill_quality", item.get("id"), {
+            "status": item.get("status"),
+            "reason": item.get("reason"),
+            "order_id": item.get("order_id"),
+            "slug": item.get("slug"),
+            "side": item.get("side"),
+            "fill_quality": item.get("fill_quality"),
+        }))
     _sync()
     return broker
 
@@ -1112,8 +1171,41 @@ async def _shutdown(broker):
         S.book.save()
 
 
+def _live_attempt_log(kind: str, intent_id, result: dict) -> dict:
+    """One trades.jsonl line for a live intent's outcome.
+
+    Existing keys stay. The planned-versus-actual fields sit beside them when
+    the attempt has already filled, partially filled, or missed.
+    """
+    record = {
+        "type": kind,
+        "id": intent_id,
+        "status": result.get("status"),
+        "reason": result.get("reason"),
+        "order_id": result.get("order_id"),
+        "shares": result.get("shares"),
+        "cost_usd": result.get("cost_usd"),
+        "cost_basis": result.get("cost_basis"),
+    }
+    if result.get("slug"):
+        record["slug"] = result.get("slug")
+    if result.get("side"):
+        record["side"] = result.get("side")
+    quality = result.get("fill_quality") or {}
+    if quality:
+        record["fill_quality"] = quality
+        for key in (
+            "planned_shares", "planned_vwap", "planned_cost_usd", "planned_best_ask",
+            "planned_limit_price", "planned_edge", "order_type", "depth_cushion_mult",
+            "actual_shares", "actual_vwap", "actual_cost_usd", "price_slippage", "share_fill_ratio",
+        ):
+            record[key] = quality.get(key)
+    return record
+
+
 async def main():
     validate_book_timing(TC)
+    validate_trader_fill(TC)
     configure_runtime()
     broker = await _arm_live()
     jlog("events.jsonl", {"type": "start", "pid": os.getpid(), "mode": S.mode, "live_reason": S.live_reason,
@@ -1197,6 +1289,9 @@ def format_check(cfg, environ, kill_exists: bool, env_file_exists: bool) -> tupl
         f"min_price: {_plain_number(band['min_price'])}",
         f"max_price: {_plain_number(band['max_price'])}",
         f"edge_threshold: {_plain_number(band['edge_threshold'])}",
+        f"depth_cushion_mult: {_plain_number(band['depth_cushion_mult'])}",
+        f"limit_price_extra_ticks: {int(band['limit_price_extra_ticks'])}",
+        f"order_type: {limits['order_type']}",
     ])
     lad = cfg.get("ladder") or {}
     if lad.get("enabled"):

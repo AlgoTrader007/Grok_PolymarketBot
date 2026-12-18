@@ -47,6 +47,7 @@ class FakeBroker:
         self.fail_lists = False
         self.cancels = 0
         self.last_prepare = None
+        self.error = None
 
     async def geoblock(self):
         if self.geo is None:
@@ -73,7 +74,10 @@ class FakeBroker:
         if self.mode == "timeout":
             raise TimeoutError("lost response")
         if self.mode == "reject":
-            return {"disposition": "rejected", "order_id": None, "status": "rejected", "error": "fak_not_filled", "fill": None}
+            return {
+                "disposition": "rejected", "order_id": None, "status": "rejected",
+                "error": self.error if self.error is not None else "fak_not_filled", "fill": None,
+            }
         if self.mode == "partial":
             return {
                 "disposition": "accepted", "order_id": "oid-partial", "status": "matched",
@@ -142,6 +146,9 @@ def test_live_config_stays_off_without_an_explicit_local_enable(tmp_path):
     assert ready["ready"] is True
     assert "YES" != "yes"
     assert live_exec.live_config({"live": {"enabled": True}}, {"POLYBTC_LIVE_CONFIRM": "yes"})["requested"] is False
+    assert live_exec.live_config({"live": {}}, {})["order_type"] == "FOK"
+    assert live_exec.live_config({"live": {"order_type": "FAK"}}, {})["order_type"] == "FAK"
+    assert live_exec.live_config({"live": {"order_type": "fok"}}, {})["order_type"] == "FOK"
 
 
 def test_rejected_partial_and_geoblock_do_not_invent_a_full_fill(tmp_path):
@@ -150,6 +157,7 @@ def test_rejected_partial_and_geoblock_do_not_invent_a_full_fill(tmp_path):
     intent = book.begin_intent(SPEC, 2)
     asyncio.run(engine.submit(intent["id"]))
     assert broker.placed == 1
+    assert broker.last_prepare["order_type"] == "FAK"
     assert book.positions == []
     assert book._intent(intent["id"])["status"] == "rejected"
     again = book.begin_intent(SPEC, 2)
@@ -270,6 +278,92 @@ def test_amount_scale_and_sdk_response_normalization():
     delayed = live_exec.normalize_sdk_response(Delayed(), prepared)
     assert delayed["status"] == "delayed"
     assert live_exec.normalize_sdk_response(Rejected(), prepared)["disposition"] == "rejected"
+
+
+PLANNED = {
+    "planned_shares": 30,
+    "planned_vwap": 0.50,
+    "planned_cost_usd": 15,
+    "planned_best_ask": 0.50,
+    "planned_limit_price": 0.51,
+    "planned_edge": 0.08,
+    "order_type": "FOK",
+    "depth_cushion_mult": 1.5,
+}
+
+
+def test_fill_quality_compares_the_plan_with_the_fill_and_a_fok_miss(tmp_path):
+    report = live_exec.fill_quality_report(
+        PLANNED, actual_shares=10, actual_cost=5.2, reason=None, order_type="FOK",
+    )
+    assert report["actual_shares"] == 10
+    assert report["actual_vwap"] == 0.52
+    assert report["actual_cost_usd"] == 5.2
+    assert report["price_slippage"] == 0.02
+    assert abs(report["share_fill_ratio"] - round(10 / 30, 6)) < 1e-9
+    assert report["reason"] is None
+    missed = live_exec.fill_quality_report(PLANNED, actual_shares=0, actual_cost=0, reason="rejected")
+    assert missed["actual_vwap"] is None
+    assert missed["price_slippage"] is None
+    assert missed["share_fill_ratio"] == 0
+    assert missed["reason"] == "fok_not_filled"
+    assert missed["order_type"] == "FOK"
+    kept = live_exec.fill_quality_report(
+        PLANNED, actual_shares=0, actual_cost=0, reason="no orders found to match with FOK order",
+    )
+    assert kept["reason"] == "no orders found to match with FOK order"
+
+    limits = dict(LIMITS)
+    limits["order_type"] = "FOK"
+    book = ExecutionBook(tmp_path / "execution_state.json", tmp_path / "KILL")
+    broker = FakeBroker()
+    engine = Engine(book, broker, limits)
+    broker.mode = "reject"
+    broker.error = "rejected"
+    spec = dict(SPEC, **PLANNED)
+    first = book.begin_intent(spec, 2)
+    assert first["order_type"] == "FOK"
+    assert first["planned_vwap"] == 0.50
+    assert first["depth_cushion_mult"] == 1.5
+    asyncio.run(engine.submit(first["id"]))
+    assert broker.last_prepare["order_type"] == "FOK"
+    quality = book._intent(first["id"])["fill_quality"]
+    assert quality["actual_shares"] == 0
+    assert quality["share_fill_ratio"] == 0
+    assert quality["reason"] == "fok_not_filled"
+    assert quality["planned_limit_price"] == 0.51
+    # A confirmed zero-fill still allows one retry, same side only.
+    broker.mode = "match"
+    second = book.begin_intent(spec, 2)
+    assert second is not None
+    asyncio.run(engine.submit(second["id"]))
+    filled = book._intent(second["id"])
+    assert filled["status"] == "filled"
+    assert filled["fill_quality"]["actual_shares"] == 30
+    assert filled["fill_quality"]["actual_vwap"] == 0.5
+    assert filled["fill_quality"]["price_slippage"] == 0
+    assert filled["fill_quality"]["share_fill_ratio"] == 1
+    assert book.positions[0]["fill_quality"]["share_fill_ratio"] == 1
+    assert book.positions[0]["best_ask"] == 0.50
+    assert book.begin_intent(spec, 2) is None
+
+    partial_book = ExecutionBook(tmp_path / "partial.json", tmp_path / "KILL")
+    partial_broker = FakeBroker()
+    partial_broker.mode = "partial"
+    partial_engine = Engine(partial_book, partial_broker, limits)
+    fak = dict(SPEC, **PLANNED)
+    fak["order_type"] = "FAK"
+    partial = partial_book.begin_intent(fak, 2)
+    asyncio.run(partial_engine.submit(partial["id"]))
+    got = partial_book._intent(partial["id"])
+    assert got["status"] == "partial"
+    assert partial_broker.last_prepare["order_type"] == "FAK"
+    assert got["fill_quality"]["actual_shares"] == 10
+    assert got["fill_quality"]["actual_cost_usd"] == 5
+    assert got["fill_quality"]["actual_vwap"] == 0.5
+    assert got["fill_quality"]["price_slippage"] == 0
+    assert abs(got["fill_quality"]["share_fill_ratio"] - round(10 / 30, 6)) < 1e-9
+    assert got["fill_quality"]["order_type"] == "FAK"
 
 
 def test_secrets_are_redacted_and_not_required_in_the_repo():

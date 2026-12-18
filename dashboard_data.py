@@ -107,6 +107,7 @@ def public_config(cfg: dict | None) -> dict:
     trader_keys = (
         "edge_threshold", "min_price", "max_price", "size_usd", "min_shares",
         "min_secs_left", "min_secs_elapsed", "max_feed_lag_s", "max_book_age_s", "fee_rate_default",
+        "depth_cushion_mult", "limit_price_extra_ticks",
     )
     ladder_keys = (
         "enabled", "start_bankroll", "risk_pct", "rungs", "max_stake_usd", "window_trades",

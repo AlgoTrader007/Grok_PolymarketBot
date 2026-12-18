@@ -51,7 +51,7 @@ def test_python_commands_replace_shell_scripts():
     config = (ROOT / "config.toml").read_text(encoding="utf-8")
     assert "enabled = false" in config
     assert "min_price        = 0.60" in config
-    assert "max_price        = 0.65" in config
+    assert "max_price        = 0.635" in config
     assert "edge_threshold   = 0.065" in config
     assert "max_price        = 0.70" not in config
     assert "price_floor" in readme
