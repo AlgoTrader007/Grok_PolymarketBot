@@ -208,6 +208,7 @@ class State:
         self.live_reason = "live_disabled"
         self.shutdown = False
         self.pending_submits = []
+        self.submit_wake = None
         self.limits = {}
         # (window start, side, reasons) already written to logs/events/skips.jsonl
         self.skip_logged = {}
@@ -840,6 +841,7 @@ def _log_fill_quality(notes) -> None:
             "slug": item.get("slug"),
             "side": item.get("side"),
             "fill_quality": item.get("fill_quality"),
+            "latency": item.get("latency"),
         }))
 
 
@@ -943,6 +945,7 @@ def trader_eval(force=False):
             continue
         jlog("signals.jsonl", sig)
         if live_requested:
+            created_wall = time.time()
             intent = S.book.begin_intent({
                 "slug": mk["slug"], "start": cur, "end": mk["end"], "side": side, "token_id": token,
                 "condition_id": mk.get("condition_id"), "stake_usd": stake, "limit_price": plan["limit_price"],
@@ -955,9 +958,13 @@ def trader_eval(force=False):
                 "planned_edge": None if plan["net_edge"] is None else round(plan["net_edge"], 6),
                 "order_type": live_exec.normalize_order_type(S.limits.get("order_type")),
                 "depth_cushion_mult": band["depth_cushion_mult"],
+                "latency": {
+                    "book_age_ms": live_exec.age_ms(created_wall, book.get("t")),
+                    "feed_age_ms": live_exec.age_ms(created_wall, fair.get("data_ts")),
+                },
             }, attempts)
             if intent:
-                S.pending_submits.append(intent["id"])
+                queue_pending_submit(intent["id"])
                 jlog("trades.jsonl", {
                     "type": "live_intent", "id": intent["id"], "slug": mk["slug"], "side": side,
                     "limit_price": plan["limit_price"], "stake_usd": stake,
@@ -1112,8 +1119,26 @@ async def housekeeping():
         await asyncio.sleep(1)
 
 
+EXECUTION_IDLE_S = 0.2
+
+
+def pending_submit_event() -> asyncio.Event:
+    if S.submit_wake is None:
+        S.submit_wake = asyncio.Event()
+    return S.submit_wake
+
+
+def queue_pending_submit(intent_id: str) -> None:
+    """Queue a live intent and wake execution_loop without waiting out the idle timeout."""
+    S.pending_submits.append(intent_id)
+    wake = S.submit_wake
+    if wake is not None:
+        wake.set()
+
+
 async def execution_loop():
     last_sweep = 0.0
+    wake = pending_submit_event()
     while not S.shutdown:
         if S.engine is not None and S.engine.broker is not None and S.limits.get("ready"):
             await S.engine.refresh_eligibility()
@@ -1130,15 +1155,21 @@ async def execution_loop():
                 _sync()
                 jlog("trades.jsonl", _live_attempt_log("live_reconcile", intent_id, result))
                 _log_fill_quality(getattr(S.engine, "last_quality_notes", None))
-        else:
-            now = time.time()
-            if S.engine is not None and now - last_sweep >= 15:
-                last_sweep = now
-                released = await S.engine.sweep_ended(now)
-                _log_released(released)
-                _log_fill_quality(getattr(S.engine, "last_quality_notes", None))
-                _sync()
-            await asyncio.sleep(0.2)
+            continue
+        now = time.time()
+        if S.engine is not None and now - last_sweep >= 15:
+            last_sweep = now
+            released = await S.engine.sweep_ended(now)
+            _log_released(released)
+            _log_fill_quality(getattr(S.engine, "last_quality_notes", None))
+            _sync()
+        wake.clear()
+        if S.pending_submits and S.engine is not None:
+            continue
+        try:
+            await asyncio.wait_for(wake.wait(), timeout=EXECUTION_IDLE_S)
+        except asyncio.TimeoutError:
+            pass
 
 
 def configure_runtime():
@@ -1252,6 +1283,8 @@ async def _arm_live():
 
 async def _shutdown(broker):
     S.shutdown = True
+    if S.submit_wake is not None:
+        S.submit_wake.set()
     if broker is not None and S.engine is not None:
         try:
             await S.engine.cancel_resting()
@@ -1293,6 +1326,14 @@ def _live_attempt_log(kind: str, intent_id, result: dict) -> dict:
             "actual_shares", "actual_vwap", "actual_cost_usd", "price_slippage", "share_fill_ratio",
         ):
             record[key] = quality.get(key)
+    latency = result.get("latency")
+    lookup = getattr(S.book, "_intent", None) if S.book is not None else None
+    if not isinstance(latency, dict) and callable(lookup) and intent_id:
+        try:
+            latency = lookup(intent_id).get("latency")
+        except (KeyError, TypeError, AttributeError):
+            latency = None
+    record["latency"] = live_exec.copy_latency(latency or {})
     return record
 
 

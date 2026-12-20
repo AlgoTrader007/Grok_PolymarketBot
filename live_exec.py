@@ -72,6 +72,98 @@ def _planned_from_spec(spec: dict) -> dict:
     }
 
 
+LATENCY_FIELDS = (
+    "book_age_ms",
+    "feed_age_ms",
+    "queue_wait_ms",
+    "prepare_ms",
+    "post_order_ms",
+    "total_submit_ms",
+)
+# perf_counter values are process-local. Persist only the relative *_ms fields.
+_INTENT_CREATED_PERF: dict[str, float] = {}
+_EPHEMERAL_INTENT_KEYS = frozenset({
+    "created_perf",
+    "submit_perf",
+    "started_perf",
+    "_created_perf",
+    "_submit_perf",
+})
+
+
+def perf_counter() -> float:
+    """Monotonic high-resolution clock. Tests may replace this."""
+    return time.perf_counter()
+
+
+def empty_latency() -> dict:
+    return {key: None for key in LATENCY_FIELDS}
+
+
+def _round_ms(value):
+    number = _opt_float(value)
+    if number is None:
+        return None
+    return round(number, 2)
+
+
+def copy_latency(value) -> dict:
+    """Return a latency dict with every field present and rounded to 2 decimals."""
+    src = value if isinstance(value, dict) else {}
+    nested = src.get("latency")
+    if isinstance(nested, dict):
+        src = nested
+    out = empty_latency()
+    for key in LATENCY_FIELDS:
+        out[key] = _round_ms(src.get(key))
+    return out
+
+
+def elapsed_ms(start, end) -> float | None:
+    if start is None or end is None:
+        return None
+    try:
+        return round((float(end) - float(start)) * 1000.0, 2)
+    except (TypeError, ValueError):
+        return None
+
+
+def age_ms(now, then) -> float | None:
+    """Wall-clock age in milliseconds. None when the source timestamp is missing."""
+    if now is None or then is None or then == "":
+        return None
+    try:
+        return round((float(now) - float(then)) * 1000.0, 2)
+    except (TypeError, ValueError):
+        return None
+
+
+def remember_intent_created(intent_id: str, stamp: float | None = None) -> None:
+    _INTENT_CREATED_PERF[str(intent_id)] = perf_counter() if stamp is None else float(stamp)
+
+
+def intent_created_perf(intent_id: str) -> float | None:
+    value = _INTENT_CREATED_PERF.get(str(intent_id))
+    return None if value is None else float(value)
+
+
+def forget_intent_created(intent_id: str | None = None) -> None:
+    if intent_id is None:
+        _INTENT_CREATED_PERF.clear()
+        return
+    _INTENT_CREATED_PERF.pop(str(intent_id), None)
+
+
+def public_intent(intent: dict) -> dict:
+    """Drop in-memory perf timestamps so a restart cannot reuse a stale clock."""
+    cleaned = dict(intent)
+    for key in list(cleaned):
+        if key in _EPHEMERAL_INTENT_KEYS or str(key).endswith("_perf"):
+            cleaned.pop(key, None)
+    cleaned["latency"] = copy_latency(cleaned)
+    return cleaned
+
+
 def fill_quality_report(planned: dict | None, *, actual_shares, actual_cost, reason=None, order_type=None) -> dict:
     """Planned book versus the fill this attempt actually got.
 
@@ -330,7 +422,10 @@ class ExecutionBook:
         data = persist.read_json(self.path, default=None)
         if not isinstance(data, dict):
             return False
-        self.intents = list(data.get("intents") or [])
+        self.intents = [
+            public_intent(item) if isinstance(item, dict) else item
+            for item in (data.get("intents") or [])
+        ]
         self.positions = list(data.get("positions") or [])
         self.pending_csv = list(data.get("pending_csv") or [])
         self.realized = float(data.get("realized") or 0)
@@ -342,7 +437,7 @@ class ExecutionBook:
     def save(self) -> None:
         persist.atomic_write(self.path, {
             "version": 1,
-            "intents": self.intents,
+            "intents": [public_intent(item) if isinstance(item, dict) else item for item in self.intents],
             "positions": self.positions,
             "pending_csv": self.pending_csv,
             "realized": round(self.realized, 4),
@@ -444,8 +539,10 @@ class ExecutionBook:
             "created_ts": time.time(),
             "entry_time_la": spec.get("entry_time_la"),
             **_planned_from_spec(spec),
+            "latency": copy_latency(spec.get("latency") if isinstance(spec.get("latency"), dict) else spec),
         }
         self.intents.append(intent)
+        remember_intent_created(intent["id"])
         self.save()
         return intent
 
@@ -699,23 +796,52 @@ class Engine:
                 "reason": updated.get("reason"),
                 "order_id": updated.get("order_id"),
                 "fill_quality": quality,
+                "latency": copy_latency(updated),
             })
         return updated
 
+    def _store_latency(self, intent_id: str, latency: dict) -> dict:
+        return self.book.mark(intent_id, latency=copy_latency(latency))
+
     async def submit(self, intent_id: str) -> dict:
+        submit_started = perf_counter()
+        created = intent_created_perf(intent_id)
         intent = self.book._intent(intent_id)
         order_type = normalize_order_type(intent.get("order_type") or self.limits.get("order_type"))
+        latency = copy_latency(intent)
+        latency["queue_wait_ms"] = elapsed_ms(created, submit_started)
+        prepare_ms = None
+        post_order_ms = None
+        finished_at = None
+        self._store_latency(intent_id, latency)
+
+        def finish() -> dict:
+            nonlocal finished_at
+            if finished_at is None:
+                finished_at = perf_counter()
+            stored = copy_latency(self.book._intent(intent_id))
+            stored["book_age_ms"] = latency["book_age_ms"]
+            stored["feed_age_ms"] = latency["feed_age_ms"]
+            stored["queue_wait_ms"] = latency["queue_wait_ms"]
+            stored["prepare_ms"] = prepare_ms
+            stored["post_order_ms"] = post_order_ms
+            stored["total_submit_ms"] = elapsed_ms(created, finished_at)
+            self._store_latency(intent_id, stored)
+            return self.book._intent(intent_id)
+
         if self.book.kill_latched(self.limits.get("kill_env", False)):
-            return self._mark_outcome(
+            self._mark_outcome(
                 intent_id, actual_shares=0, actual_cost=0, reason="kill_switch",
                 status="not_sent", order_type=order_type,
             )
+            return finish()
         allowed = await self.refresh_eligibility(force=False)
         if not allowed:
-            return self._mark_outcome(
+            self._mark_outcome(
                 intent_id, actual_shares=0, actual_cost=0, reason=self.block_reason,
                 status="not_sent", order_type=order_type,
             )
+            return finish()
         await self.refresh_balance()
         spendable = spendable_usd(self.balance_usd, self.allowance_usd)
         if spendable is not None:
@@ -723,12 +849,14 @@ class Engine:
                 intent["stake_usd"], intent["limit_price"], intent["fee_rate"], intent["fee_exp"],
             )
             if spendable < Decimal(str(intent["stake_usd"])) + fee:
-                return self._mark_outcome(
+                self._mark_outcome(
                     intent_id, actual_shares=0, actual_cost=0, reason="insufficient_balance",
                     status="not_sent", order_type=order_type,
                     error_class="insufficient_balance",
                     error_message="pUSD balance or allowance is below stake plus fee",
                 )
+                return finish()
+        prepare_started = perf_counter()
         try:
             prepared = await self.broker.prepare_buy(
                 asset_id=intent["token_id"],
@@ -737,13 +865,18 @@ class Engine:
                 order_type=order_type,
             )
         except NotSent as exc:
-            return self._not_sent(intent_id, exc, order_type)
+            prepare_ms = elapsed_ms(prepare_started, perf_counter())
+            self._not_sent(intent_id, exc, order_type)
+            return finish()
         except Exception as exc:
-            return self._mark_outcome(
+            prepare_ms = elapsed_ms(prepare_started, perf_counter())
+            self._mark_outcome(
                 intent_id, actual_shares=0, actual_cost=0, reason=type(exc).__name__,
                 status="not_sent", order_type=order_type,
                 error_class=type(exc).__name__, error_message=self._error_text(exc),
             )
+            return finish()
+        prepare_ms = elapsed_ms(prepare_started, perf_counter())
         self.book.mark(
             intent_id,
             status="submitting",
@@ -763,30 +896,41 @@ class Engine:
                 # An exception from post is not a wait_for timeout, even if its type is TimeoutError.
                 raise AmbiguousSubmit(type(exc).__name__, str(exc)) from exc
 
+        post_started = perf_counter()
+        post_error = None
+        result = None
         try:
             result = await asyncio.wait_for(
                 _invoke_post(),
                 timeout=float(self.limits.get("submit_timeout_s") or 20),
             )
-        except NotSent as exc:
-            return self._not_sent(intent_id, exc, order_type)
-        except AmbiguousSubmit as exc:
-            return self.book.mark(
+        except (NotSent, AmbiguousSubmit, asyncio.TimeoutError, TimeoutError) as exc:
+            post_error = exc
+        post_order_ms = elapsed_ms(post_started, perf_counter())
+        finished_at = perf_counter()
+        if isinstance(post_error, NotSent):
+            self._not_sent(intent_id, post_error, order_type)
+            return finish()
+        if isinstance(post_error, AmbiguousSubmit):
+            self.book.mark(
                 intent_id,
                 status="submit_unknown",
-                reason=f"submit_error:{exc.error_class}",
-                error_class=exc.error_class,
-                error_message=self._error_text(exc.error_message),
+                reason=f"submit_error:{post_error.error_class}",
+                error_class=post_error.error_class,
+                error_message=self._error_text(post_error.error_message),
             )
-        except (asyncio.TimeoutError, TimeoutError):
-            return self.book.mark(
+            return finish()
+        if isinstance(post_error, (asyncio.TimeoutError, TimeoutError)):
+            self.book.mark(
                 intent_id,
                 status="submit_unknown",
                 reason="submit_timeout",
                 error_class="TimeoutError",
                 error_message="wait_for exceeded submit_timeout_s",
             )
-        return self._apply_result(intent_id, result)
+            return finish()
+        self._apply_result(intent_id, result)
+        return finish()
 
     def _apply_result(self, intent_id: str, result: dict) -> dict:
         disposition = result.get("disposition")
