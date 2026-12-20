@@ -58,6 +58,11 @@ def test_python_commands_replace_shell_scripts():
     assert "Exactly 0.30 and exactly 0.65 are inside the band" in readme
     assert "skip_report.py" in readme
     assert "events/skips.jsonl" in readme
+    assert "America/New_York" in readme
+    assert "unresolved_after_window" in readme
+    assert "submit_error" in readme
+    assert "insufficient_balance" in readme
+    assert 'order_type = "FOK"' in (ROOT / "config.toml").read_text(encoding="utf-8")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert r"D:\python\Grok_Polymarket" in readme
     assert "POLYBTC_LIVE_CONFIRM" in readme

@@ -43,7 +43,9 @@ When the book passes, live mode sends one Fill-or-Kill (FOK) buy through the off
 Unavoidable exchange behavior, from the current order docs:
 
 * The book can move after the check. FOK buys the whole stake at or below `limit_price`, or it buys nothing. It does not leave a partial position. FAK, if you set it, buys the shares still available at or below the cap and cancels the rest. The bot keeps the actual fill and does not send a second order to top the position up.
-* A zero fill that the API confirms (including a FOK miss, or a reconcile that proves the order never landed) may be retried once, on the same side only. `max_attempts_per_window` stays 2. The other side stays blocked for that window.
+* A zero fill that the API confirms (including a FOK miss, a validation reject, or a reconcile that proves the order never landed) may be retried once, on the same side only, and only when the gates still pass on a fresh check. `max_attempts_per_window` stays 2. The other side stays blocked for that window. A window still cannot hold more than one filled position.
+* `live_submit` rows in `trades.jsonl` include `error_class` and `error_message` for a failed or ambiguous post. The message is truncated and stripped of known secrets. `reason` is `submit_timeout` only when `asyncio.wait_for` actually hits `submit_timeout_s`. An exception from `post_order` is `submit_error:<Class>`. A validation or user-input reject is `not_sent` with `validation:<Class>` and does not count as an ambiguous submit.
+* After `submit_unknown`, the bot waits `reconcile_delay_s` (3 seconds) and reads open orders and account trades for that token. It tries up to `reconcile_attempts` (3) times. It does not post again during that lookup. A confirmed miss (`absent` / `confirmed_not_placed`) drops the reserved stake and the same side can be evaluated again, still under `max_attempts_per_window` and the time and edge gates. A fill or partial is locked and is not retried. If the lookup fails, or more than one trade could match, the intent stays `submit_unknown` and does not retry yet.
 * If the HTTP response is lost, the intent is already on disk as `submit_unknown`. The bot looks up the order and account trades before it will send anything else. If the lookup fails, or more than one trade could match, it stays unresolved and does not retry.
 * This market had taker delay enabled (`itode: true`). A `delayed` response is not a fill. The bot polls `get_order` and account trades. Amounts of zero on that response are not a position.
 * A FOK or FAK order is not supposed to rest. If one is still live, the bot calls `cancel_all` for this account. Use an account that this bot is the only trader on.
@@ -51,7 +53,9 @@ Unavoidable exchange behavior, from the current order docs:
 * Until trade records arrive, a matched size can be valued at the limit price, which is the worst price the order was allowed to pay. Settlement PnL uses the trade cost once those records exist. `cost_basis` is `trades`, `human`/`e6`, or `limit_price_cap`.
 * Fees are charged by Polymarket at match time in pUSD. They are not a field inside the signed order. Winning shares redeem for $1. Losing shares redeem for $0. The bot does not redeem; it accounts the resolution.
 
-Open cost of unsettled fills, plus the stake reserved by an in-flight intent, cannot exceed `max_open_cost_usd` (75). One window still cannot exceed the $15 stake.
+Open cost of unsettled fills, plus the stake reserved by an in-flight intent, cannot exceed `max_open_cost_usd` (250 in this `config.toml`). One window still cannot exceed the configured stake. Before a live order the bot also reads pUSD balance and allowance (`get_balance_allowance` for collateral, cached for `balance_max_age_s`, 15 seconds). If the lower of those is below the stake plus the taker-fee estimate, the side is skipped with `insufficient_balance`. That read does not place an order and does not change approvals.
+
+A `submit_unknown` reserves its stake until a lookup says the order is absent, until a fill is booked at the actual cost, or until the reservation expires. On every startup, including a paper startup, those intents are cleaned before new entries. Paper mode still never posts. When a key and wallet are present and no proxy is set, startup does the same read-only order and trade lookup and then closes the client. When they are not present, an intent whose window ended more than `unknown_expire_s` (1 hour) ago is marked `expired` with reason `unresolved_after_window` and stops counting toward the cap. The event is `reservation_released` in `events.jsonl`. The same sweep runs while the process is up: once a window has ended, a lookup with no fill releases the stake immediately, and an unknown that is still unresolved an hour after the window drops off the cap.
 
 ## Compounded profits ladder
 
@@ -262,7 +266,7 @@ Skip counts, from the same checkout. This reads `logs\events\skips.jsonl` and do
 .\.venv\Scripts\python.exe skip_report.py --day 2026-11-10
 ```
 
-`price_floor` is a best ask below `min_price`. `price_cap` is a best ask above `max_price`. `market_rules:version` is a market version this bot does not trade. A repeated evaluation of the same window, side, and reason set is one line.
+`price_floor` is a best ask below `min_price`. `price_cap` is a best ask above `max_price`. `market_rules:version` is a market version this bot does not trade. `insufficient_balance` is a live skip when pUSD balance or allowance is below the stake plus the fee estimate. A repeated evaluation of the same window, side, and reason set is one line.
 
 ## Live PnL chart
 
@@ -411,7 +415,7 @@ Leave the kill file in place if the next start must not enter. Remove it first w
 | `gates.py` | Edge, ask floor, ask cap, tick, depth, staleness, one-side, and geoblock decisions |
 | `live_exec.py` | Official SDK adapter, durable intents, reconcile, cancel |
 | `settlement.py` | Official outcome and restart restore |
-| `view.py` | Reads `logs/state.json`. Open positions show mode. `--mode` filters them |
+| `view.py` | Reads `logs/state.json`. Open positions show mode. `--mode` filters them. The header shows open fill cost, reserved stake, and the cap |
 | `risk_report.py` | Official rows only, with mode. `--mode` filters the day. Green week does not enable live mode |
 | `skip_report.py` | Counts `price_floor`, `price_cap`, and other reasons in `logs/events/skips.jsonl` |
 | `dashboard.py` | Read-only browser dashboard on 127.0.0.1:8766. Mode filter. Does not send orders |
@@ -422,6 +426,6 @@ Logs in `logs/`: `signals.jsonl`, `trades.jsonl`, `trades.csv` (with `mode`), `t
 
 ## Tests
 
-`python -m pytest -q` covers config and geoblock refusal, the 0.30 ask floor, the 0.65 ask cap, the unchanged 0.05 edge, stake, stale data, the 8 second book-age gate, REST resync from `book_resync_s`, both-side blocking, partial and rejected and ambiguous submits, duplicate prevention across a restart, official settlement retry, skip-reason counts, the compounded profits ladder (official rows, per-mode bankroll, unknown rows excluded, stake cap, and open-cost cap), the trade-mode migration, insert, and backfill, the dashboard data layer (Eastern Time ranges, the official filter, the mode filter, drawdown, redaction, and missing logs), and the Python-only command docs. The order API is mocked. No test places a real order. GitHub Actions runs that suite on `windows-latest` and `ubuntu-latest` with Python 3.12.
+`python -m pytest -q` covers config and geoblock refusal, the 0.30 ask floor, the 0.65 ask cap, the unchanged 0.05 edge, stake, stale data, the 8 second book-age gate, REST resync from `book_resync_s`, both-side blocking, partial and rejected and ambiguous submits, real `post_order` error labels, bounded unknown-submit reconcile, stuck-reservation cleanup, the pUSD balance check, duplicate prevention across a restart, official settlement retry, skip-reason counts, the compounded profits ladder (official rows, per-mode bankroll, unknown rows excluded, stake cap, and open-cost cap), the trade-mode migration, insert, and backfill, the dashboard data layer (Eastern Time ranges, the official filter, the mode filter, drawdown, redaction, and missing logs), and the Python-only command docs. The order API is mocked. No test places a real order. GitHub Actions runs that suite on `windows-latest` and `ubuntu-latest` with Python 3.12.
 
 Not tested, on purpose: no funded account, no real order, no cancel against the production CLOB, no live geoblock pass from an allowed country, and no claim that the model would have made money. A FOK miss and a FAK partial caused by the book moving are implemented and mocked; the production matching engine was not exercised.

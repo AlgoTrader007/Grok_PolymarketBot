@@ -85,6 +85,7 @@ def test_skip_report_counts_price_floor_and_price_cap(tmp_path, capsys):
         {"ts_la": "2026-11-16T01:00:02-08:00", "type": "skip", "reason": "price_cap", "reasons": ["price_cap"]},
         {"ts_la": "2026-11-10T01:00:00-08:00", "type": "skip", "reason": "price_floor", "reasons": ["price_floor"]},
         {"ts_la": "2026-11-16T01:00:03-08:00", "type": "skip", "reason": "edge"},
+        {"ts_la": "2026-11-16T01:00:04-08:00", "type": "skip", "reason": "insufficient_balance", "reasons": ["insufficient_balance"]},
     ]
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     assert skip_report.main(["--path", str(path), "--day", "2026-11-16"]) == 0
@@ -93,6 +94,7 @@ def test_skip_report_counts_price_floor_and_price_cap(tmp_path, capsys):
     assert "price_cap: 1" in out
     assert "edge: 1" in out
     assert "feed_stale: 1" in out
+    assert "insufficient_balance: 1" in out
     assert "orders: not sent" in out
     assert "2026-11-10" not in out
 
@@ -117,6 +119,7 @@ def test_skip_record_names_price_floor():
     assert rec["min_price"] == 0.30
     assert rec["max_price"] == 0.65
     assert skip_report.reasons_of({"reason": "price_cap"}) == ["price_cap"]
+    assert skip_report.reasons_of({"reasons": ["insufficient_balance"]}) == ["insufficient_balance"]
 
 
 def test_view_shows_price_floor_skip_reason(tmp_path):

@@ -48,6 +48,7 @@ class FakeBroker:
         self.cancels = 0
         self.last_prepare = None
         self.error = None
+        self.secrets = []
 
     async def geoblock(self):
         if self.geo is None:
@@ -199,7 +200,10 @@ def test_timeout_is_reconciled_before_any_retry_and_survives_restart(tmp_path):
     broker.mode = "timeout"
     intent = book.begin_intent(SPEC, 2)
     asyncio.run(engine.submit(intent["id"]))
-    assert book._intent(intent["id"])["status"] == "submit_unknown"
+    unknown = book._intent(intent["id"])
+    assert unknown["status"] == "submit_unknown"
+    assert unknown["reason"] == "submit_error:TimeoutError"
+    assert unknown["reason"] != "submit_timeout"
     assert book.begin_intent(SPEC, 2) is None
     saved = json.loads((tmp_path / "execution_state.json").read_text(encoding="utf-8"))
     assert "0xshould-never-be-stored" not in json.dumps(saved)
