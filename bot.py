@@ -565,7 +565,7 @@ async def discovery_loop(session):
         if S.book is not None:
             open_starts = {int(item["start"]) for item in S.book.positions if item.get("start") is not None}
             open_starts.update(int(item["start"]) for item in S.book.intents
-                               if item.get("start") is not None and item.get("status") not in {"not_sent", "rejected", "absent", "unmatched"})
+                               if item.get("start") is not None and item.get("status") not in {"not_sent", "rejected", "absent", "unmatched", "expired"})
         for st in [key for key in S.markets if key < cur - 3600 and key not in open_starts]:
             del S.markets[st]
         await asyncio.sleep(5)
@@ -789,6 +789,7 @@ SIGNAL_SKIP_REASONS = (
     "feed_stale",
     "ptb_stale",
     "book_stale",
+    "insufficient_balance",
 )
 
 
@@ -798,6 +799,48 @@ def skip_worth_logging(reasons) -> bool:
         if text in SIGNAL_SKIP_REASONS or text.startswith("market_rules"):
             return True
     return False
+
+
+def should_open_readonly_reconcile(limits: dict, environ: dict) -> bool:
+    """Paper may query the CLOB when a key and wallet exist and no proxy is set.
+
+    The lookup never posts. Missing credentials use the time-based expiry instead.
+    A ready live config connects on its own path, so this stays false there.
+    """
+    if limits.get("ready"):
+        return False
+    key = str(environ.get("POLYMARKET_PRIVATE_KEY") or "")
+    wallet = str(environ.get("POLYMARKET_WALLET_ADDRESS") or "")
+    if not key or not wallet:
+        return False
+    if gates.proxy_env_set(environ):
+        return False
+    return True
+
+
+def _log_released(items) -> None:
+    for item in items or []:
+        jlog("events.jsonl", {
+            "type": "reservation_released",
+            "id": item.get("id"),
+            "slug": item.get("slug"),
+            "side": item.get("side"),
+            "status": item.get("status"),
+            "reason": item.get("reason"),
+            "stake_usd": item.get("stake_usd"),
+        })
+
+
+def _log_fill_quality(notes) -> None:
+    for item in notes or []:
+        jlog("trades.jsonl", _live_attempt_log("live_fill_quality", item.get("id"), {
+            "status": item.get("status"),
+            "reason": item.get("reason"),
+            "order_id": item.get("order_id"),
+            "slug": item.get("slug"),
+            "side": item.get("side"),
+            "fill_quality": item.get("fill_quality"),
+        }))
 
 
 _last_eval_t = 0.0
@@ -841,6 +884,8 @@ def trader_eval(force=False):
         exch_age = (now - book["exch_ts"]) if book.get("exch_ts") else None
         block = S.book.entry_block(cur, side, 1 if not live_requested else attempts)
         occupied = side if block == "already_entered" else ("Down" if side == "Up" else "Up") if block == "opposite_side" else None
+        balance = getattr(S.engine, "balance_usd", None) if live_requested and S.engine is not None else None
+        allowance = getattr(S.engine, "allowance_usd", None) if live_requested and S.engine is not None else None
         plan = gates.evaluate_entry(
             fair=side_fair, asks=asks, fee_rate=mk["fee_rate"], fee_exp=mk["fee_exp"],
             max_price=band["max_price"], min_price=band["min_price"], edge_threshold=band["edge_threshold"],
@@ -857,6 +902,7 @@ def trader_eval(force=False):
             live=live_requested, live_entry_allowed=bool(S.engine and S.engine.entry_allowed),
             open_cost_usd=S.book.open_cost(), reserved_usd=S.book.reserved_cost(),
             max_open_cost_usd=open_cost_cap(),
+            balance_usd=balance, allowance_usd=allowance,
         )
         ev["sides"][side] = {
             "fair": side_fair, "ask": plan["best_ask"], "ask_size": plan["best_ask_size"], "bid": max(book["bids"]) if book.get("bids") else None,
@@ -1045,7 +1091,7 @@ async def housekeeping():
             if S.book is not None:
                 intents = [{"id": item.get("id"), "slug": item.get("slug"), "side": item.get("side"), "status": item.get("status"),
                             "shares": item.get("shares"), "cost_usd": item.get("cost_usd"), "order_id": item.get("order_id")}
-                           for item in S.book.intents if item.get("status") not in {"rejected", "absent", "unmatched", "not_sent"}]
+                           for item in S.book.intents if item.get("status") not in {"rejected", "absent", "unmatched", "not_sent", "expired"}]
             status = {"updated_la": la(), "updated_unix": round(now, 3), "uptime_s": int(now - S.started),
                       "eval": {k: v for k, v in snapshot.items() if k != "_sigkey"},
                       "sigma_src": S.sigma_src, "open_positions": S.positions, "realized_pnl": round(S.realized, 4),
@@ -1053,6 +1099,9 @@ async def housekeeping():
                       "feed_source": S.feed_source, "feed_status": S.feed_status, "feed_creds": S.feed_creds,
                       "markets": sorted(m["slug"] for m in S.markets.values()), "pid": os.getpid(), "mode": S.mode,
                       "live_reason": S.live_reason, "kill": bool(S.book and S.book.kill), "open_intents": intents,
+                      "open_cost": round(S.book.open_cost(), 6) if S.book else 0.0,
+                      "reserved_cost": round(S.book.reserved_cost(), 6) if S.book else 0.0,
+                      "max_open_cost_usd": open_cost_cap(),
                       "ladder": LADDER.current if LADDER is not None else None}
             persist.atomic_write(os.path.join(LOG, "state.json"), status)
         except Exception as exc:
@@ -1064,17 +1113,31 @@ async def housekeeping():
 
 
 async def execution_loop():
+    last_sweep = 0.0
     while not S.shutdown:
         if S.engine is not None and S.engine.broker is not None and S.limits.get("ready"):
             await S.engine.refresh_eligibility()
             S.live_reason = S.engine.block_reason
             S.mode = "live" if S.engine.entry_allowed else "live_blocked"
+            await S.engine.refresh_balance()
         if S.pending_submits and S.engine is not None:
             intent_id = S.pending_submits.pop(0)
             result = await S.engine.submit(intent_id)
             _sync()
             jlog("trades.jsonl", _live_attempt_log("live_submit", intent_id, result))
+            if result.get("status") == "submit_unknown":
+                result = await S.engine.reconcile_after_unknown(intent_id, stopped=lambda: S.shutdown)
+                _sync()
+                jlog("trades.jsonl", _live_attempt_log("live_reconcile", intent_id, result))
+                _log_fill_quality(getattr(S.engine, "last_quality_notes", None))
         else:
+            now = time.time()
+            if S.engine is not None and now - last_sweep >= 15:
+                last_sweep = now
+                released = await S.engine.sweep_ended(now)
+                _log_released(released)
+                _log_fill_quality(getattr(S.engine, "last_quality_notes", None))
+                _sync()
             await asyncio.sleep(0.2)
 
 
@@ -1118,11 +1181,41 @@ def configure_runtime():
     _sync()
 
 
+async def _readonly_startup_reconcile() -> None:
+    """Clean stuck intents without posting. Paper closes the client before trading starts."""
+    if S.engine is None:
+        return
+    if not should_open_readonly_reconcile(S.limits, os.environ):
+        _log_released(await S.engine.startup_cleanup(time.time(), cancel_resting=False))
+        _log_fill_quality(getattr(S.engine, "last_quality_notes", None))
+        return
+    broker = live_exec.PolymarketBroker(os.environ)
+    try:
+        await broker.connect()
+    except Exception as exc:
+        jlog("events.jsonl", {"type": "reconcile_connect_failed", "err": type(exc).__name__})
+        await broker.close()
+        _log_released(await S.engine.startup_cleanup(time.time(), cancel_resting=False))
+        _log_fill_quality(getattr(S.engine, "last_quality_notes", None))
+        return
+    S.engine.broker = broker
+    try:
+        released = await S.engine.startup_cleanup(time.time(), cancel_resting=False)
+    finally:
+        await broker.close()
+        S.engine.broker = None
+        S.engine.entry_allowed = False
+    _log_released(released)
+    _log_fill_quality(getattr(S.engine, "last_quality_notes", None))
+
+
 async def _arm_live():
     if not S.limits.get("requested"):
         S.mode = "paper"
         S.live_reason = "live_disabled"
         S.engine = live_exec.Engine(S.book, None, S.limits)
+        await _readonly_startup_reconcile()
+        _sync()
         return None
     if not S.limits.get("ready"):
         S.mode = "live_blocked"
@@ -1130,6 +1223,8 @@ async def _arm_live():
         S.engine = live_exec.Engine(S.book, None, S.limits)
         S.engine.entry_allowed = False
         S.engine.block_reason = S.live_reason
+        await _readonly_startup_reconcile()
+        _sync()
         return None
     broker = live_exec.PolymarketBroker(os.environ)
     S.engine = live_exec.Engine(S.book, broker, S.limits)
@@ -1146,15 +1241,11 @@ async def _arm_live():
         await S.engine.refresh_eligibility(force=True)
     S.mode = "live" if S.engine.entry_allowed else "live_blocked"
     S.live_reason = S.engine.block_reason
-    for item in await S.engine.reconcile_open():
-        jlog("trades.jsonl", _live_attempt_log("live_fill_quality", item.get("id"), {
-            "status": item.get("status"),
-            "reason": item.get("reason"),
-            "order_id": item.get("order_id"),
-            "slug": item.get("slug"),
-            "side": item.get("side"),
-            "fill_quality": item.get("fill_quality"),
-        }))
+    released = await S.engine.startup_cleanup(time.time(), cancel_resting=True)
+    _log_released(released)
+    _log_fill_quality(getattr(S.engine, "last_quality_notes", None))
+    if getattr(broker, "client", None) is not None:
+        await S.engine.refresh_balance(force=True)
     _sync()
     return broker
 
@@ -1186,6 +1277,8 @@ def _live_attempt_log(kind: str, intent_id, result: dict) -> dict:
         "shares": result.get("shares"),
         "cost_usd": result.get("cost_usd"),
         "cost_basis": result.get("cost_basis"),
+        "error_class": result.get("error_class"),
+        "error_message": result.get("error_message"),
     }
     if result.get("slug"):
         record["slug"] = result.get("slug")
@@ -1208,10 +1301,19 @@ async def main():
     validate_trader_fill(TC)
     configure_runtime()
     broker = await _arm_live()
-    jlog("events.jsonl", {"type": "start", "pid": os.getpid(), "mode": S.mode, "live_reason": S.live_reason,
-                          "config_live_enabled": bool((CFG.get("live") or {}).get("enabled", False)),
-                          "restored_open": len(S.positions), "kill": bool(S.book.kill),
-                          "feed_source": S.feed_source, "feed_creds": S.feed_creds})
+    jlog("events.jsonl", {
+        "type": "start", "pid": os.getpid(), "mode": S.mode, "live_reason": S.live_reason,
+        "config_live_enabled": bool((CFG.get("live") or {}).get("enabled", False)),
+        "restored_open": len(S.positions), "kill": bool(S.book.kill),
+        "feed_source": S.feed_source, "feed_creds": S.feed_creds,
+        "max_open_cost_usd": (S.limits or {}).get("max_open_cost_usd"),
+        "order_type": (S.limits or {}).get("order_type"),
+        "submit_timeout_s": (S.limits or {}).get("submit_timeout_s"),
+        "stake": current_stake(),
+        "max_attempts_per_window": (S.limits or {}).get("max_attempts"),
+        "open_cost": S.book.open_cost() if S.book else 0.0,
+        "reserved_cost": S.book.reserved_cost() if S.book else 0.0,
+    })
     async with aiohttp.ClientSession(trust_env=False, headers={"User-Agent": "polybtc/1.0"}) as session:
         await bootstrap_sigma(session)
         for pos in list(S.positions):
@@ -1340,7 +1442,7 @@ async def cancel_all():
         print("Live client was not created. No cancel was sent.")
         return 2
     result = await S.engine.cancel_resting()
-    await S.engine.reconcile_open()
+    await S.engine.startup_cleanup(time.time(), cancel_resting=True)
     await broker.close()
     print("Cancel requested. New entries stay off until you run: python bot.py --clear-kill")
     print("canceled" if result.get("ok") else "cancel_failed")

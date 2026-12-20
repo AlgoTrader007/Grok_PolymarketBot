@@ -211,6 +211,24 @@ def test_one_direction_blocks_the_other_side_and_a_second_entry():
     assert "already_entered" in same["reasons"]
 
 
+def test_balance_below_stake_plus_fee_is_insufficient_balance():
+    short = gates.evaluate_entry(**_kw(live=True, live_entry_allowed=True, balance_usd=15.50, allowance_usd=100))
+    assert "insufficient_balance" in short["reasons"]
+    assert short["action"] == "skip"
+    allowed = gates.evaluate_entry(**_kw(live=True, live_entry_allowed=True, balance_usd=16, allowance_usd=100))
+    assert allowed["action"] == "enter"
+    thin_allowance = gates.evaluate_entry(**_kw(
+        live=True, live_entry_allowed=True, balance_usd=100, allowance_usd=1,
+    ))
+    assert "insufficient_balance" in thin_allowance["reasons"]
+    paper = gates.evaluate_entry(**_kw(live=False, balance_usd=0, allowance_usd=0))
+    assert paper["action"] == "enter"
+    omitted = gates.evaluate_entry(**_kw(live=True, live_entry_allowed=True))
+    assert omitted["action"] == "enter"
+    assert "insufficient_balance" not in omitted["reasons"]
+    assert gates.entry_fee_estimate(15, "0.50", "0.07", 1) == Decimal("0.52500")
+
+
 def test_live_constraints_and_exposure_cap():
     missing = gates.evaluate_entry(**_kw(live=True, live_entry_allowed=True, tick=None))
     assert "constraints_unknown" in missing["reasons"]

@@ -43,6 +43,10 @@ max_open_cost_usd = 250        # unsettled fill cost plus reserved stake
 max_attempts_per_window = 2     # a retry is allowed only after a confirmed zero-fill, same side only
 submit_timeout_s = 20
 geoblock_max_age_s = 30
+reconcile_delay_s = 3           # wait after submit_unknown before a read-only order/trade lookup
+reconcile_attempts = 3          # bounded lookup retries; never posts a new order
+unknown_expire_s = 3600         # unresolved submit_unknown stops reserving this long after the window ends
+balance_max_age_s = 15          # cache the read-only pUSD balance and allowance check
 
 [scout]
 poll_interval_s  = 1.0    # RTDS snapshot re-request cadence (snapshot-only feed; see README)
